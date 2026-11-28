@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -30,12 +31,14 @@ type Client struct {
 	client    *http.Client
 	connected atomic.Bool
 	accountID string
+	leverage  int
 }
 
 func NewClient(apiKey, apiSecret string) *Client {
 	return &Client{
 		apiKey: apiKey, apiSecret: apiSecret,
-		client: &http.Client{Timeout: 10 * time.Second},
+		client:   &http.Client{Timeout: 10 * time.Second},
+		leverage: 10,
 	}
 }
 
@@ -270,6 +273,49 @@ func (c *Client) GetSpotBalance(ctx context.Context, currency string) (*exchange
 	return &exchange.Balance{Currency: currency, Free: free, Used: locked, Total: free + locked}, nil
 }
 
+func (c *Client) PlaceSpotOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	params := url.Values{}
+	params.Set("account-id", c.accountID)
+	params.Set("symbol", strings.ToLower(req.Symbol))
+	params.Set("amount", strconv.FormatFloat(req.Amount, 'f', -1, 64))
+
+	orderType := ""
+	if req.OrderType == exchange.OrderTypeMarket {
+		if req.Side == "buy" {
+			orderType = "buy-market"
+		} else {
+			orderType = "sell-market"
+		}
+	} else {
+		if req.Side == "buy" {
+			orderType = "buy-limit"
+		} else {
+			orderType = "sell-limit"
+		}
+		params.Set("price", strconv.FormatFloat(req.Price, 'f', -1, 64))
+	}
+	params.Set("type", orderType)
+
+	data, err := c.signedRequest(SpotBaseURL, "POST", "/v1/order/orders/place", params)
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+	var result struct {
+		Status string `json:"status"`
+		Data   string `json:"data"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+	if result.Status != "ok" {
+		return &exchange.OrderResult{Success: false, Message: "order failed"}, fmt.Errorf("order failed")
+	}
+	return &exchange.OrderResult{
+		Success: true, OrderID: result.Data, Symbol: req.Symbol,
+		Side: req.Side, Amount: req.Amount, Price: req.Price, Status: "submitted",
+	}, nil
+}
+
 // ========== 선물 ==========
 
 func (c *Client) GetFuturesTicker(ctx context.Context, symbol string) (*exchange.Ticker, error) {
@@ -373,6 +419,54 @@ func (c *Client) GetFuturesBalance(ctx context.Context) (*exchange.Balance, erro
 	return &exchange.Balance{Currency: "USDT"}, nil
 }
 
+func (c *Client) PlaceFuturesOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	params := url.Values{}
+	params.Set("contract_code", strings.ToUpper(req.Symbol))
+	volume := int(math.Round(req.Amount))
+	if volume <= 0 {
+		return &exchange.OrderResult{Success: false, Message: "volume must be > 0"}, fmt.Errorf("invalid volume: %f", req.Amount)
+	}
+	params.Set("volume", strconv.Itoa(volume))
+	params.Set("lever_rate", strconv.Itoa(c.leverage))
+	if req.Side == "buy" {
+		params.Set("direction", "buy")
+	} else {
+		params.Set("direction", "sell")
+	}
+	if req.ReduceOnly {
+		params.Set("offset", "close")
+	} else {
+		params.Set("offset", "open")
+	}
+	if req.OrderType == exchange.OrderTypeMarket {
+		params.Set("order_price_type", "opponent")
+	} else {
+		params.Set("order_price_type", "limit")
+		params.Set("price", strconv.FormatFloat(req.Price, 'f', -1, 64))
+	}
+
+	data, err := c.signedRequest(FuturesBaseURL, "POST", "/linear-swap-api/v1/swap_cross_order", params)
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+	var result struct {
+		Status string `json:"status"`
+		Data   struct {
+			OrderID int64 `json:"order_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+	if result.Status != "ok" {
+		return &exchange.OrderResult{Success: false, Message: "order failed"}, fmt.Errorf("order failed")
+	}
+	return &exchange.OrderResult{
+		Success: true, OrderID: strconv.FormatInt(result.Data.OrderID, 10),
+		Symbol: req.Symbol, Side: req.Side, Amount: req.Amount, Price: req.Price, Status: "submitted",
+	}, nil
+}
+
 func (c *Client) GetPosition(ctx context.Context, symbol string) (*exchange.Position, error) {
 	params := url.Values{}
 	params.Set("contract_code", strings.ToUpper(symbol))
@@ -458,6 +552,17 @@ func (c *Client) GetAllPositions(ctx context.Context) ([]*exchange.Position, err
 		})
 	}
 	return positions, nil
+}
+
+func (c *Client) SetLeverage(ctx context.Context, symbol string, leverage int) error {
+	params := url.Values{}
+	params.Set("contract_code", strings.ToUpper(symbol))
+	params.Set("lever_rate", strconv.Itoa(leverage))
+	_, err := c.signedRequest(FuturesBaseURL, "POST", "/linear-swap-api/v1/swap_cross_switch_lever_rate", params)
+	if err == nil {
+		c.leverage = leverage
+	}
+	return err
 }
 
 func (c *Client) GetAllBalances(ctx context.Context) (map[string]*exchange.Balance, error) {

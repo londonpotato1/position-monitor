@@ -2,7 +2,9 @@ import { useEffect, useRef } from 'react'
 import { usePositionStore } from '../stores/positionStore'
 import HedgePairTable from '../components/HedgePairTable'
 import FuturesPairTable from '../components/FuturesPairTable'
+import LogMonitor from '../components/LogMonitor'
 import { FailedExchangesBanner } from '../components/PnLDisplay'
+import ActiveTasks from '../components/ActiveTasks'
 
 const REFRESH_INTERVAL_MS = 5000
 
@@ -55,6 +57,7 @@ export default function Hedged() {
       )}
 
       <FailedExchangesBanner exchanges={failedExchanges} />
+      <ActiveTasks />
 
       {isEmpty && !loading && (
         <div
@@ -69,6 +72,8 @@ export default function Hedged() {
       {/* 헷지 행이 없어도 켜둔 알림(ON · 현재 행 없음)을 끌 수 있도록 표를 유지 */}
       {(sfPairs.length > 0 || (liqAlert?.keys.length ?? 0) > 0 || !!liqAlertError) && <HedgePairTable pairs={sfPairs} />}
       {ffPairs.length > 0 && <FuturesPairTable pairs={ffPairs} />}
+      <div style={{ height: 180 }} /> {/* 로그 모니터 공간 */}
+      <LogMonitor />
     </div>
   )
 }

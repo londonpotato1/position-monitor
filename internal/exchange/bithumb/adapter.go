@@ -59,6 +59,21 @@ func (a *Adapter) GetAllBalances(ctx context.Context) (map[string]*exchange.Bala
 	return a.client.GetAllBalances(ctx)
 }
 
+// PlaceOrder 주문
+func (a *Adapter) PlaceOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	return a.client.PlaceOrder(ctx, req)
+}
+
+// CancelOrder 주문 취소
+func (a *Adapter) CancelOrder(ctx context.Context, orderID, symbol string) error {
+	return a.client.CancelOrder(ctx, orderID, symbol)
+}
+
+// GetOrderStatus 주문 상태 조회
+func (a *Adapter) GetOrderStatus(ctx context.Context, orderID, symbol string) (*exchange.OrderResult, error) {
+	return a.client.GetOrderStatus(ctx, orderID, symbol)
+}
+
 // GetAvailableMarkets 마켓 목록
 func (a *Adapter) GetAvailableMarkets() []string {
 	return []string{"BTC", "ETH", "XRP", "USDT", "SOL", "DOGE"}

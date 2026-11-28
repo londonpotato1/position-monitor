@@ -45,6 +45,71 @@ export interface HedgedPositionsResponse {
 }
 
 // ============================================================
+// History 타입
+// ============================================================
+
+export interface CloseRecord {
+  id: number
+  timestamp: string
+  pairId: string
+  coin: string
+  spotExchange: string
+  futuresExchange: string
+  marketType: string
+  side: string
+  size: number
+  spotPrice: number
+  futuresPrice: number
+  pnl: number
+  closeType: string   // 'full', 'gradual', 'unmatched'
+  status: string      // 'success', 'partial', 'failed'
+  errorMessage: string
+}
+
+export interface HistoryFilter {
+  coin: string
+  exchange: string
+  status: string
+  closeType: string
+  fromDate: string
+  toDate: string
+  limit: number
+  offset: number
+}
+
+export interface CloseStats {
+  totalCount: number
+  successCount: number
+  failedCount: number
+  totalPnl: number
+  totalSize: number
+}
+
+export interface DailyPnL {
+  date: string
+  pnl: number
+  count: number
+}
+
+// ============================================================
+// Rules 타입
+// ============================================================
+
+export interface AutoRule {
+  id: number
+  name: string
+  coin: string
+  conditionType: string  // 'pnl_percent' | 'pnl_usd' | 'funding_rate' | 'hold_time' | 'trailing_stop'
+  operator: string       // 'gte', 'lte'
+  threshold: number
+  action: string         // 'close', 'alert', 'close_and_alert'
+  enabled: boolean
+  createdAt: string
+  lastTriggered: string
+  triggerCount: number
+}
+
+// ============================================================
 // Portfolio / Dashboard 타입
 // ============================================================
 
@@ -101,6 +166,19 @@ export interface CumulativeReturn {
 }
 
 // ============================================================
+// Settings 타입
+// ============================================================
+
+export interface NotificationSettings {
+  enabled: boolean
+  onClose: boolean
+  onRuleTrigger: boolean
+  onUnmatchedAlert: boolean
+  dailySummary: boolean
+  configured: boolean  // 읽기 전용: TELEGRAM_* 텔레그램 키 존재 (저장 시 백엔드가 무시)
+}
+
+// ============================================================
 // Chart 타입
 // ============================================================
 
@@ -120,3 +198,22 @@ export interface AssetDistributionItem {
   pct: number
 }
 
+// 모달 타입
+export type CloseModalType = 'close' | 'gradual'
+
+export interface CloseModalTarget {
+  type: CloseModalType
+  // 페어 청산
+  pairId?: string
+  coin?: string
+  matchedSize?: number
+  spotExchange?: string
+  futuresExchange?: string
+  direction?: string
+  // 미매칭 청산
+  exchange?: string
+  marketType?: string
+  symbol?: string
+  side?: string
+  size?: number
+}

@@ -57,47 +57,86 @@ func NewExchangeManager(logger zerolog.Logger) *ExchangeManager {
 	}
 }
 
+// 부팅 직후 네트워크 미준비 대비: 첫 연결 실패 거래소만 5초 간격 최대 12회(60초) 재시도
+const (
+	startupConnectRetries    = 12
+	startupConnectRetryDelay = 5 * time.Second
+)
+
 // Initialize 설정에서 거래소 초기화
+// 연결 시도마다 em.mu 를 잡고(Reconnect*), 재시도 대기 중에는 잠그지 않는다.
 func (em *ExchangeManager) Initialize(ctx context.Context, cfg *config.Config) error {
-	em.mu.Lock()
-	defer em.mu.Unlock()
+	attempts := make(map[string]func() error)
 
-	successCount := 0
-
-	// 국내 거래소 초기화
+	// 국내 거래소
 	if cfg.Upbit.Enabled && cfg.Upbit.APIKey != "" {
-		if err := em.connectDomestic(ctx, "upbit", cfg.Upbit.APIKey, cfg.Upbit.APISecret); err != nil {
-			em.logger.Error().Err(err).Msg("upbit 연결 실패")
-		} else {
-			successCount++
+		attempts["upbit"] = func() error {
+			return em.ReconnectDomestic(ctx, "upbit", cfg.Upbit.APIKey, cfg.Upbit.APISecret)
 		}
 	}
-
 	if cfg.Bithumb.Enabled && cfg.Bithumb.APIKey != "" {
-		if err := em.connectDomestic(ctx, "bithumb", cfg.Bithumb.APIKey, cfg.Bithumb.APISecret); err != nil {
-			em.logger.Error().Err(err).Msg("bithumb 연결 실패")
-		} else {
-			successCount++
+		attempts["bithumb"] = func() error {
+			return em.ReconnectDomestic(ctx, "bithumb", cfg.Bithumb.APIKey, cfg.Bithumb.APISecret)
 		}
 	}
 
-	// 해외 거래소 초기화
+	// 해외 거래소
 	for name, exCfg := range cfg.Exchanges {
 		if !exCfg.Enabled || exCfg.APIKey == "" {
 			continue
 		}
-
-		if err := em.connectOverseas(ctx, name, exCfg.APIKey, exCfg.APISecret, exCfg.Passphrase, exCfg.Ed25519PrivateKey, exCfg.WSAPIKey); err != nil {
-			em.logger.Error().Err(err).Str("exchange", name).Msg("거래소 연결 실패")
-		} else {
-			successCount++
+		attempts[name] = func() error {
+			return em.ReconnectOverseas(ctx, name, exCfg.APIKey, exCfg.APISecret, exCfg.Passphrase, exCfg.Ed25519PrivateKey, exCfg.WSAPIKey)
 		}
 	}
 
+	failed := connectWithRetry(ctx, attempts, startupConnectRetries, startupConnectRetryDelay, em.logger)
+	for name, err := range failed {
+		em.logger.Error().Err(err).Str("exchange", name).Msg("거래소 연결 실패")
+	}
+
+	em.mu.Lock()
 	em.initialized = true
-	em.logger.Info().Int("count", successCount).Msg("거래소 초기화 완료")
+	em.mu.Unlock()
+	em.logger.Info().Int("count", len(attempts)-len(failed)).Msg("거래소 초기화 완료")
 
 	return nil
+}
+
+// connectWithRetry 전체 1회 시도 후, 실패한 것만 wait 간격으로 최대 rounds 회 재시도.
+// 첫 시도 이후 rounds*wait 가 지나면 새 재시도 회차는 시작하지 않음 (진행 중인 접속은 끊지 않음).
+// ctx 취소 시 즉시 반환. 끝까지 실패한 이름 → 마지막 에러 반환.
+func connectWithRetry(ctx context.Context, attempts map[string]func() error, rounds int, wait time.Duration, log zerolog.Logger) map[string]error {
+	failed := make(map[string]error)
+	for name, connect := range attempts {
+		if err := connect(); err != nil {
+			failed[name] = err
+		}
+	}
+	deadline := time.Now().Add(time.Duration(rounds) * wait)
+
+	for round := 1; round <= rounds && len(failed) > 0 && time.Now().Before(deadline); round++ {
+		names := make([]string, 0, len(failed))
+		for name := range failed {
+			names = append(names, name)
+		}
+		log.Warn().Int("round", round).Int("max", rounds).Strs("exchanges", names).Msg("거래소 연결 재시도 대기")
+
+		select {
+		case <-ctx.Done():
+			return failed
+		case <-time.After(wait):
+		}
+
+		for name := range failed {
+			if err := attempts[name](); err != nil {
+				failed[name] = err
+			} else {
+				delete(failed, name)
+			}
+		}
+	}
+	return failed
 }
 
 // connectDomestic 국내 거래소 연결 (내부 사용)

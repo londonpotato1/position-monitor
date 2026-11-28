@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -38,7 +39,7 @@ type TelegramNotifier struct {
 	chatID   string
 	client   *http.Client
 	logger   zerolog.Logger
-	master   bool // 설정 마스터 스위치 (생성 시 고정, 이후 읽기 전용)
+	master   atomic.Bool // Settings 마스터 스위치 (런타임 변경)
 }
 
 // NewTelegramNotifier creates a new Telegram notifier.
@@ -47,12 +48,13 @@ func NewTelegramNotifier(botToken, chatID string, masterEnabled bool, logger zer
 	t := &TelegramNotifier{
 		botToken: botToken,
 		chatID:   chatID,
-		master:   masterEnabled,
 		logger:   logger,
 		client: &http.Client{
 			Timeout: 10 * time.Second,
 		},
 	}
+	t.master.Store(masterEnabled)
+
 	if err := t.DisabledReason(); err != nil {
 		t.logger.Warn().Err(err).Msg("[Telegram] 비활성 — 메시지 전송 안 함")
 	} else {
@@ -75,7 +77,7 @@ func (t *TelegramNotifier) DisabledReason() error {
 	if len(missing) > 0 {
 		err = fmt.Errorf("%w: %s", ErrKeysMissing, strings.Join(missing, ", "))
 	}
-	if !t.master {
+	if !t.master.Load() {
 		if err == nil {
 			return ErrMasterOff
 		}
@@ -84,22 +86,59 @@ func (t *TelegramNotifier) DisabledReason() error {
 	return err
 }
 
-// Send sends a plain text message synchronously.
+// SetEnabled updates the master switch at runtime (키 존재 여부는 별도로 계속 요구).
+func (t *TelegramNotifier) SetEnabled(enabled bool) {
+	t.master.Store(enabled)
+}
+
+// Send sends a plain text message asynchronously.
 func (t *TelegramNotifier) Send(message string) error {
+	return t.sendMessage(message, "")
+}
+
+// SendAsync fires Send in a goroutine; errors are logged only.
+func (t *TelegramNotifier) SendAsync(message string) {
+	go func() {
+		if err := t.Send(message); err != nil && !errors.Is(err, ErrMasterOff) && !errors.Is(err, ErrKeysMissing) {
+			t.logger.Error().Err(err).Msg("[Telegram] 비동기 전송 실패")
+		}
+	}()
+}
+
+// SendFormatted sends an HTML-formatted message with title and body.
+func (t *TelegramNotifier) SendFormatted(title, body string) error {
+	text := fmt.Sprintf("<b>%s</b>\n%s", title, body)
+	return t.sendMessage(text, "HTML")
+}
+
+// SendHTML sends a pre-formatted HTML message as-is.
+func (t *TelegramNotifier) SendHTML(text string) error {
+	return t.sendMessage(text, "HTML")
+}
+
+// sendMessage is the core send implementation (synchronous).
+func (t *TelegramNotifier) sendMessage(text, parseMode string) error {
 	if err := t.DisabledReason(); err != nil {
 		t.logger.Debug().Err(err).Msg("[Telegram] 비활성화 상태로 메시지 스킵")
 		return err
 	}
 
-	body, err := json.Marshal(map[string]string{
+	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", t.botToken)
+
+	payload := map[string]string{
 		"chat_id": t.chatID,
-		"text":    message,
-	})
+		"text":    text,
+	}
+	if parseMode != "" {
+		payload["parse_mode"] = parseMode
+	}
+
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("JSON 마샬링 실패: %w", err)
 	}
 
-	resp, err := t.client.Post("https://api.telegram.org/bot"+t.botToken+"/sendMessage", "application/json", bytes.NewReader(body))
+	resp, err := t.client.Post(url, "application/json", bytes.NewReader(body))
 	if err != nil {
 		err = sanitizeURLError(err)
 		t.logger.Error().Err(err).Msg("[Telegram] 전송 오류")

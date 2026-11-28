@@ -27,7 +27,7 @@ func TestSymbolRegistryMappings(t *testing.T) {
 	}
 }
 
-// 어댑터 조회 경로(GetFuturesTicker / GetPosition 등)는 받은 base를 ResolveFuturesBase로 다시 변환한다 → 선물 base가 같은 거래소의 현물 키이면 이중 변환된다.
+// 청산 경로는 이미 변환된 선물 base를 어댑터에 넘기고 어댑터가 다시 변환한다 → 선물 base가 같은 거래소의 현물 키이면 이중 변환된다.
 func TestSymbolRegistryFuturesBaseNotSpotKey(t *testing.T) {
 	for exName, spotMap := range FuturesRegistry {
 		for spotBase, mapping := range spotMap {

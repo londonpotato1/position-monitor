@@ -144,6 +144,19 @@ func (s *PortfolioService) GetSummary(ctx context.Context) (*PortfolioSummary, e
 			continue
 		}
 
+		// 업비트: KRW 마켓 전체 가격을 한 번에 조회. 요청 자체가 실패하면 코인별 조회로 대체.
+		var krwPrices map[string]float64
+		if bp, ok := domEx.(interface {
+			GetKRWPrices(context.Context) (map[string]float64, error)
+		}); ok {
+			prices, err := bp.GetKRWPrices(ctx)
+			if err != nil {
+				s.logger.Warn().Str("exchange", name).Err(err).Msg("일괄 가격 조회 실패, 코인별 조회로 대체")
+			} else {
+				krwPrices = prices
+			}
+		}
+
 		spotValueUSD := 0.0
 		for coin, bal := range balances {
 			if bal.Total <= 0 {
@@ -153,15 +166,21 @@ func (s *PortfolioService) GetSummary(ctx context.Context) (*PortfolioSummary, e
 				spotValueUSD += bal.Total / usdtKRWRate
 				continue
 			}
-			// 코인 → KRW 가격 조회
-			priceCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			ticker, err := domEx.GetTicker(priceCtx, coin)
-			cancel()
-			if err != nil || ticker == nil || ticker.Price <= 0 {
+			// 코인 → KRW 가격 조회 (일괄 결과에 없는 코인 = KRW 마켓 없음)
+			price := krwPrices[coin]
+			if krwPrices == nil {
+				priceCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				ticker, err := domEx.GetTicker(priceCtx, coin)
+				cancel()
+				if err == nil && ticker != nil {
+					price = ticker.Price
+				}
+			}
+			if price <= 0 {
 				s.logger.Warn().Str("exchange", name).Str("coin", coin).Msg("가격 조회 실패, 스킵")
 				continue
 			}
-			spotValueUSD += bal.Total * ticker.Price / usdtKRWRate
+			spotValueUSD += bal.Total * price / usdtKRWRate
 		}
 
 		es := &ExchangeSummary{
@@ -339,45 +358,6 @@ func (s *PortfolioService) SaveDailySnapshot(ctx context.Context) error {
 
 	s.logger.Info().Str("date", date).Float64("totalUSD", summary.TotalAssetsUSD).Msg("일별 스냅샷 저장")
 	return nil
-}
-
-// GetSnapshots 최근 N일 스냅샷 조회
-func (s *PortfolioService) GetSnapshots(days int) ([]DailySnapshot, error) {
-	if days <= 0 {
-		days = 30
-	}
-
-	rows, err := s.db.Query(`
-		SELECT date, total_assets_usd, total_pnl
-		FROM daily_snapshots
-		ORDER BY date DESC
-		LIMIT ?
-	`, days)
-	if err != nil {
-		return nil, fmt.Errorf("스냅샷 조회 실패: %w", err)
-	}
-	defer rows.Close()
-
-	var snapshots []DailySnapshot
-	for rows.Next() {
-		var snap DailySnapshot
-		var totalPnL sql.NullFloat64
-		if err := rows.Scan(&snap.Date, &snap.TotalAssetsUSD, &totalPnL); err != nil {
-			return nil, fmt.Errorf("스냅샷 스캔 실패: %w", err)
-		}
-		if totalPnL.Valid {
-			snap.TotalPnL = totalPnL.Float64
-		}
-		snapshots = append(snapshots, snap)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("스냅샷 rows 에러: %w", err)
-	}
-
-	if snapshots == nil {
-		snapshots = []DailySnapshot{}
-	}
-	return snapshots, nil
 }
 
 // StartDailySnapshot 매일 00:00 UTC에 스냅샷 자동 저장

@@ -366,6 +366,71 @@ func (c *Client) GetAllBalances(ctx context.Context) (map[string]*exchange.Balan
 	return balances, nil
 }
 
+// PlaceSpotOrder 현물 주문
+func (c *Client) PlaceSpotOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	orderType := "limit"
+	if req.OrderType == exchange.OrderTypeMarket {
+		orderType = "market"
+	}
+
+	orderReq := map[string]interface{}{
+		"instId":  req.Symbol,
+		"tdMode":  "cash",
+		"side":    strings.ToLower(req.Side),
+		"ordType": orderType,
+		"sz":      strconv.FormatFloat(req.Amount, 'f', -1, 64),
+	}
+
+	if req.OrderType == exchange.OrderTypeMarket {
+		orderReq["tgtCcy"] = "base_ccy"
+	}
+
+	if req.OrderType == exchange.OrderTypeLimit {
+		orderReq["px"] = strconv.FormatFloat(req.Price, 'f', -1, 64)
+	}
+
+	body, _ := json.Marshal(orderReq)
+	data, err := c.signedRequest("POST", "/api/v5/trade/order", string(body))
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	var resp APIResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	if !resp.IsSuccess() {
+		return &exchange.OrderResult{Success: false, Message: resp.Msg}, fmt.Errorf("%s", resp.Msg)
+	}
+
+	var orders []struct {
+		OrdID string `json:"ordId"`
+		SCode string `json:"sCode"`
+		SMsg  string `json:"sMsg"`
+	}
+	if err := json.Unmarshal(resp.Data, &orders); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	if len(orders) == 0 || orders[0].SCode != "0" {
+		msg := "order failed"
+		if len(orders) > 0 {
+			msg = orders[0].SMsg
+		}
+		return &exchange.OrderResult{Success: false, Message: msg}, fmt.Errorf("%s", msg)
+	}
+
+	return &exchange.OrderResult{
+		Success: true,
+		OrderID: orders[0].OrdID,
+		Symbol:  req.Symbol,
+		Side:    req.Side,
+		Amount:  req.Amount,
+		Price:   req.Price,
+	}, nil
+}
+
 // ========== 선물 API ==========
 
 // GetFuturesTicker 선물 티커 조회
@@ -464,6 +529,84 @@ func (c *Client) GetFuturesBalance(ctx context.Context) (*exchange.Balance, erro
 	return &exchange.Balance{Currency: "USDT"}, nil
 }
 
+// PlaceFuturesOrder 선물 주문
+func (c *Client) PlaceFuturesOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	var orderType string
+	if req.OrderType == exchange.OrderTypeMarket {
+		orderType = "market"
+	} else {
+		switch req.TimeInForce {
+		case "", exchange.TimeInForceGTC:
+			orderType = "limit"
+		case exchange.TimeInForceIOC:
+			orderType = "ioc"
+		case exchange.TimeInForceFOK:
+			orderType = "fok"
+		default:
+			return &exchange.OrderResult{Success: false, Message: "unsupported TimeInForce: " + req.TimeInForce}, fmt.Errorf("unsupported TimeInForce: %s", req.TimeInForce)
+		}
+	}
+
+	side := strings.ToLower(req.Side)
+
+	orderReq := map[string]interface{}{
+		"instId":  req.Symbol,
+		"tdMode":  "cross",
+		"side":    side,
+		"ordType": orderType,
+		"sz":      strconv.FormatFloat(req.Amount, 'f', -1, 64),
+	}
+
+	if req.OrderType == exchange.OrderTypeLimit {
+		orderReq["px"] = strconv.FormatFloat(req.Price, 'f', -1, 64)
+	}
+
+	if req.ReduceOnly {
+		orderReq["reduceOnly"] = true
+	}
+
+	body, _ := json.Marshal(orderReq)
+	data, err := c.signedRequest("POST", "/api/v5/trade/order", string(body))
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	var resp APIResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	if !resp.IsSuccess() {
+		return &exchange.OrderResult{Success: false, Message: resp.Msg}, fmt.Errorf("%s", resp.Msg)
+	}
+
+	var orders []struct {
+		OrdID string `json:"ordId"`
+		SCode string `json:"sCode"`
+		SMsg  string `json:"sMsg"`
+	}
+	if err := json.Unmarshal(resp.Data, &orders); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	if len(orders) == 0 || orders[0].SCode != "0" {
+		msg := "order failed"
+		if len(orders) > 0 {
+			msg = orders[0].SMsg
+		}
+		return &exchange.OrderResult{Success: false, Message: msg}, fmt.Errorf("%s", msg)
+	}
+
+	return &exchange.OrderResult{
+		Success: true,
+		OrderID: orders[0].OrdID,
+		Symbol:  req.Symbol,
+		Side:    req.Side,
+		Amount:  req.Amount,
+		Price:   req.Price,
+	}, nil
+}
+
 // GetPosition 선물 포지션 조회
 func (c *Client) GetPosition(ctx context.Context, symbol string) (*exchange.Position, error) {
 	endpoint := "/api/v5/account/positions?instId=" + symbol
@@ -514,6 +657,8 @@ func (c *Client) GetPosition(ctx context.Context, symbol string) (*exchange.Posi
 			side = "short"
 			size = -size
 		}
+	} else if side != "" {
+		return nil, fmt.Errorf("OKX account in HEDGE mode (posSide=%s); only net mode supported", side)
 	}
 
 	return &exchange.Position{
@@ -574,16 +719,8 @@ func (c *Client) GetAllPositions(ctx context.Context) ([]*exchange.Position, err
 				side = "short"
 				size = -size
 			}
-		} else if side == "long" {
-			// hedge mode: pos is always positive, side is explicit
-			if size < 0 {
-				size = -size
-			}
-		} else if side == "short" {
-			// hedge mode: pos is always positive, side is explicit
-			if size < 0 {
-				size = -size
-			}
+		} else if side != "" {
+			return nil, fmt.Errorf("OKX account in HEDGE mode (posSide=%s); only net mode supported", side)
 		}
 
 		entryPrice, _ := strconv.ParseFloat(r.AvgPx, 64)
@@ -612,6 +749,90 @@ func (c *Client) GetAllPositions(ctx context.Context) ([]*exchange.Position, err
 	}
 
 	return positions, nil
+}
+
+// contractSizeCache 계약 사이즈 캐시
+var contractSizeCache = make(map[string]float64)
+
+// GetContractSize OKX 선물 계약 단위 조회
+func (c *Client) GetContractSize(ctx context.Context, symbol string) (float64, error) {
+	base := strings.ToUpper(symbol)
+	if idx := strings.Index(base, "-"); idx > 0 {
+		base = base[:idx]
+	}
+
+	if size, ok := contractSizeCache[base]; ok {
+		return size, nil
+	}
+
+	instID := base + "-USDT-SWAP"
+	endpoint := "/api/v5/public/instruments?instType=SWAP&instId=" + instID
+
+	data, err := c.publicRequest(endpoint)
+	if err != nil {
+		contractSizeCache[base] = 1.0
+		return 1.0, nil
+	}
+
+	var resp APIResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		contractSizeCache[base] = 1.0
+		return 1.0, nil
+	}
+
+	if !resp.IsSuccess() {
+		contractSizeCache[base] = 1.0
+		return 1.0, nil
+	}
+
+	var instruments []struct {
+		InstID string `json:"instId"`
+		CtVal  string `json:"ctVal"`
+	}
+	if err := json.Unmarshal(resp.Data, &instruments); err != nil {
+		contractSizeCache[base] = 1.0
+		return 1.0, nil
+	}
+
+	if len(instruments) == 0 {
+		contractSizeCache[base] = 1.0
+		return 1.0, nil
+	}
+
+	ctVal, _ := strconv.ParseFloat(instruments[0].CtVal, 64)
+	if ctVal <= 0 {
+		ctVal = 1.0
+	}
+
+	contractSizeCache[base] = ctVal
+	return ctVal, nil
+}
+
+// ConvertToContracts 코인 수량을 계약 수로 변환
+func (c *Client) ConvertToContracts(ctx context.Context, symbol string, amount float64) (float64, error) {
+	contractSize, err := c.GetContractSize(ctx, symbol)
+	if err != nil {
+		return 0, err
+	}
+
+	contracts := amount / contractSize
+
+	rounded := float64(int64(contracts + 0.5))
+	if absVal(contracts-rounded) < 0.001 {
+		contracts = rounded
+	}
+
+	contracts = float64(int64(contracts*100)) / 100.0
+
+	return contracts, nil
+}
+
+// absVal 절대값
+func absVal(x float64) float64 {
+	if x < 0 {
+		return -x
+	}
+	return x
 }
 
 // getUSDTPrice 코인의 USDT 가격 조회 (stablecoin은 1.0 반환)

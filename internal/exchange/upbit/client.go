@@ -15,6 +15,8 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+
+	"github.com/londonpotato1/position-monitor/internal/exchange"
 )
 
 const (
@@ -149,6 +151,165 @@ func (c *Client) GetAccounts() ([]AccountResponse, error) {
 	return accounts, nil
 }
 
+// OrderRequest 주문 요청
+type OrderRequest struct {
+	Market  string `json:"market"`
+	Side    string `json:"side"`     // bid (매수) or ask (매도)
+	Volume  string `json:"volume"`   // 수량
+	Price   string `json:"price"`    // 가격 (limit만)
+	OrdType string `json:"ord_type"` // limit, price, market
+}
+
+// Trade 개별 체결 내역
+type Trade struct {
+	Price  string `json:"price"`
+	Volume string `json:"volume"`
+	Funds  string `json:"funds"`
+	Side   string `json:"side"`
+}
+
+// OrderResponse 주문 응답
+type OrderResponse struct {
+	UUID            string  `json:"uuid"`
+	Side            string  `json:"side"`
+	OrdType         string  `json:"ord_type"`
+	Price           string  `json:"price"`
+	AvgPrice        string  `json:"avg_price"`
+	State           string  `json:"state"`
+	Market          string  `json:"market"`
+	CreatedAt       string  `json:"created_at"`
+	Volume          string  `json:"volume"`
+	RemainingVolume string  `json:"remaining_volume"`
+	ExecutedVolume  string  `json:"executed_volume"`
+	PaidFee         string  `json:"paid_fee"`
+	TradesCount     int     `json:"trades_count"`
+	Trades          []Trade `json:"trades"`
+}
+
+// PlaceOrder 주문
+func (c *Client) PlaceOrder(market, side, volume, price, ordType string) (*OrderResponse, error) {
+	params := map[string]string{
+		"market":   market,
+		"side":     side,
+		"ord_type": ordType,
+	}
+
+	switch ordType {
+	case "limit":
+		params["volume"] = volume
+		params["price"] = price
+	case "price":
+		// 시장가 매수: price만 전송 (KRW 금액)
+		params["price"] = price
+	case "market":
+		// 시장가 매도: volume만 전송
+		params["volume"] = volume
+	}
+
+	// 쿼리스트링 생성
+	values := url.Values{}
+	for k, v := range params {
+		values.Add(k, v)
+	}
+	queryString := values.Encode()
+
+	// JWT 생성
+	token, err := c.generateToken(hashQuery(queryString))
+	if err != nil {
+		return nil, err
+	}
+
+	// 요청
+	reqURL := BaseURL + "/orders?" + queryString
+	req, err := http.NewRequest("POST", reqURL, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("주문 오류 (%d): %s", resp.StatusCode, string(body))
+	}
+
+	var order OrderResponse
+	if err := json.Unmarshal(body, &order); err != nil {
+		return nil, err
+	}
+
+	return &order, nil
+}
+
+// GetOrder 주문 조회
+func (c *Client) GetOrder(uuid string) (*OrderResponse, error) {
+	params := map[string]string{"uuid": uuid}
+	data, err := c.request("GET", "/order", params, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var order OrderResponse
+	if err := json.Unmarshal(data, &order); err != nil {
+		return nil, err
+	}
+
+	return &order, nil
+}
+
+// CancelOrder 주문 취소
+func (c *Client) CancelOrder(orderUUID string) (*OrderResponse, error) {
+	values := url.Values{}
+	values.Add("uuid", orderUUID)
+	queryString := values.Encode()
+
+	token, err := c.generateToken(hashQuery(queryString))
+	if err != nil {
+		return nil, err
+	}
+
+	reqURL := BaseURL + "/order?" + queryString
+	req, err := http.NewRequest("DELETE", reqURL, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("취소 오류 (%d): %s", resp.StatusCode, string(body))
+	}
+
+	var order OrderResponse
+	if err := json.Unmarshal(body, &order); err != nil {
+		return nil, err
+	}
+
+	return &order, nil
+}
+
 // TickerResponse 현재가 응답
 type TickerResponse struct {
 	Market            string  `json:"market"`
@@ -193,3 +354,89 @@ func (c *Client) GetTicker(markets string) ([]TickerResponse, error) {
 	return tickers, nil
 }
 
+// GetTickers 다중 심볼 현재가 조회
+func (c *Client) GetTickers(symbols []string) ([]TickerResponse, error) {
+	if len(symbols) == 0 {
+		return []TickerResponse{}, nil
+	}
+
+	markets := ""
+	for i, symbol := range symbols {
+		if i > 0 {
+			markets += ","
+		}
+		markets += "KRW-" + symbol
+	}
+
+	return c.GetTicker(markets)
+}
+
+// MarketResponse 마켓 정보 응답
+type MarketResponse struct {
+	Market      string `json:"market"`
+	KoreanName  string `json:"korean_name"`
+	EnglishName string `json:"english_name"`
+}
+
+// GetMarkets KRW 마켓 목록 조회
+func (c *Client) GetMarkets() ([]MarketResponse, error) {
+	reqURL := BaseURL + "/market/all"
+
+	resp, err := c.client.Get(reqURL)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	var allMarkets []MarketResponse
+	if err := json.Unmarshal(body, &allMarkets); err != nil {
+		return nil, err
+	}
+
+	// KRW 마켓만 필터링
+	var krwMarkets []MarketResponse
+	for _, m := range allMarkets {
+		if len(m.Market) > 4 && m.Market[:4] == "KRW-" {
+			krwMarkets = append(krwMarkets, m)
+		}
+	}
+
+	return krwMarkets, nil
+}
+
+// GetOrdersChance 주문 가능 정보 조회
+func (c *Client) GetOrdersChance(market string) (*exchange.MarketOrderSupport, error) {
+	params := map[string]string{"market": market}
+	data, err := c.request("GET", "/orders/chance", params, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var resp struct {
+		Market struct {
+			BidTypes []string `json:"bid_types"`
+			AskTypes []string `json:"ask_types"`
+		} `json:"market"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, err
+	}
+
+	result := &exchange.MarketOrderSupport{}
+	for _, t := range resp.Market.BidTypes {
+		if t == "price" {
+			result.BidMarketOrder = true
+		}
+	}
+	for _, t := range resp.Market.AskTypes {
+		if t == "market" {
+			result.AskMarketOrder = true
+		}
+	}
+	return result, nil
+}

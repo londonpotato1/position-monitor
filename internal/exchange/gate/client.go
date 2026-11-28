@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"strconv"
@@ -260,6 +261,78 @@ func (c *Client) GetSpotBalance(ctx context.Context, currency string) (*exchange
 	return &exchange.Balance{Currency: currency}, nil
 }
 
+// PlaceSpotOrder 현물 주문
+func (c *Client) PlaceSpotOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	orderType := "limit"
+	if req.OrderType == exchange.OrderTypeMarket {
+		orderType = "market"
+	}
+
+	// 시장가 매수: Gate는 amount가 quote(USDT) 기준
+	orderAmount := req.Amount
+	if req.OrderType == exchange.OrderTypeMarket && strings.ToLower(req.Side) == "buy" {
+		ticker, err := c.GetSpotTicker(ctx, req.Symbol)
+		if err != nil {
+			return &exchange.OrderResult{Success: false, Message: "시장가 매수 가격 조회 실패: " + err.Error()}, err
+		}
+		orderAmount = req.Amount * ticker.Price * 1.02
+		log.Printf("[Gate] 시장가 매수 변환: 수량 %.6f -> USDT %.4f (가격 %.4f x 1.02)", req.Amount, orderAmount, ticker.Price)
+	}
+
+	orderReq := map[string]interface{}{
+		"currency_pair": req.Symbol,
+		"side":          strings.ToLower(req.Side),
+		"type":          orderType,
+		"amount":        strconv.FormatFloat(orderAmount, 'f', -1, 64),
+	}
+
+	if req.OrderType == exchange.OrderTypeLimit {
+		orderReq["price"] = strconv.FormatFloat(req.Price, 'f', -1, 64)
+	}
+
+	body, _ := json.Marshal(orderReq)
+	data, err := c.signedRequest("POST", "/api/v4/spot/orders", "", string(body))
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	var result struct {
+		ID           string `json:"id"`
+		CurrencyPair string `json:"currency_pair"`
+		Side         string `json:"side"`
+		Amount       string `json:"amount"`
+		Price        string `json:"price"`
+		FilledAmount string `json:"filled_amount"`
+		AvgDealPrice string `json:"avg_deal_price"`
+		Status       string `json:"status"`
+		Message      string `json:"message"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	if result.Message != "" {
+		return &exchange.OrderResult{Success: false, Message: result.Message}, fmt.Errorf("%s", result.Message)
+	}
+
+	amount, _ := strconv.ParseFloat(result.Amount, 64)
+	filled, _ := strconv.ParseFloat(result.FilledAmount, 64)
+	price, _ := strconv.ParseFloat(result.Price, 64)
+	avgPrice, _ := strconv.ParseFloat(result.AvgDealPrice, 64)
+
+	return &exchange.OrderResult{
+		Success:  true,
+		OrderID:  result.ID,
+		Symbol:   result.CurrencyPair,
+		Side:     result.Side,
+		Amount:   amount,
+		Price:    price,
+		Filled:   filled,
+		AvgPrice: avgPrice,
+		Status:   result.Status,
+	}, nil
+}
+
 // ========== 선물 API ==========
 
 // GetFuturesTicker 선물 티커 조회
@@ -374,6 +447,79 @@ func (c *Client) GetFuturesBalance(ctx context.Context) (*exchange.Balance, erro
 		Free:     free,
 		Used:     total - free,
 		Total:    total,
+	}, nil
+}
+
+// PlaceFuturesOrder 선물 주문
+func (c *Client) PlaceFuturesOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	// Gate.io 선물은 size로 주문 (양수=롱, 음수=숏)
+	size := int64(req.Amount)
+	if strings.ToLower(req.Side) == "sell" {
+		size = -size
+	}
+
+	orderReq := map[string]interface{}{
+		"contract": req.Symbol,
+		"size":     size,
+	}
+
+	if req.OrderType == exchange.OrderTypeLimit {
+		orderReq["price"] = strconv.FormatFloat(req.Price, 'f', -1, 64)
+		orderReq["tif"] = "gtc"
+	} else {
+		orderReq["price"] = "0"
+		orderReq["tif"] = "ioc"
+	}
+
+	if req.ReduceOnly {
+		orderReq["reduce_only"] = true
+	}
+
+	body, _ := json.Marshal(orderReq)
+	data, err := c.signedRequest("POST", "/api/v4/futures/usdt/orders", "", string(body))
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	var result struct {
+		ID        int64  `json:"id"`
+		Contract  string `json:"contract"`
+		Size      int64  `json:"size"`
+		Left      int64  `json:"left"`
+		Price     string `json:"price"`
+		FillPrice string `json:"fill_price"`
+		Status    string `json:"status"`
+		Label     string `json:"label"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	if result.Label != "" {
+		return &exchange.OrderResult{Success: false, Message: result.Label}, fmt.Errorf("%s", result.Label)
+	}
+
+	side := "buy"
+	amount := float64(result.Size)
+	if result.Size < 0 {
+		side = "sell"
+		amount = float64(-result.Size)
+	}
+
+	priceStr := result.FillPrice
+	if priceStr == "" || priceStr == "0" {
+		priceStr = result.Price
+	}
+	price, _ := strconv.ParseFloat(priceStr, 64)
+
+	return &exchange.OrderResult{
+		Success: true,
+		OrderID: strconv.FormatInt(result.ID, 10),
+		Symbol:  result.Contract,
+		Side:    side,
+		Amount:  amount,
+		Price:   price,
+		Status:  result.Status,
 	}, nil
 }
 

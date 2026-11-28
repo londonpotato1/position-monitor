@@ -56,6 +56,11 @@ func (a *Adapter) GetSpotBalance(ctx context.Context, currency string) (*exchang
 	return nil, fmt.Errorf("spot trading not supported on Hyperliquid DEX")
 }
 
+// PlaceSpotOrder 현물 주문 - Hyperliquid는 현물 미지원
+func (a *Adapter) PlaceSpotOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	return nil, fmt.Errorf("spot trading not supported on Hyperliquid DEX")
+}
+
 // ========== 선물 ==========
 
 // GetFuturesTicker 선물 티커 조회
@@ -78,6 +83,11 @@ func (a *Adapter) GetAllBalances(ctx context.Context) (map[string]*exchange.Bala
 	return map[string]*exchange.Balance{}, nil
 }
 
+// PlaceFuturesOrder 선물 주문
+func (a *Adapter) PlaceFuturesOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	return a.client.PlaceFuturesOrder(ctx, req)
+}
+
 // GetAllPositions 전체 선물 포지션 조회
 func (a *Adapter) GetAllPositions(ctx context.Context) ([]*exchange.Position, error) {
 	return a.client.GetAllPositions(ctx)
@@ -86,6 +96,19 @@ func (a *Adapter) GetAllPositions(ctx context.Context) ([]*exchange.Position, er
 // GetPosition 포지션 조회
 func (a *Adapter) GetPosition(ctx context.Context, symbol string) (*exchange.Position, error) {
 	return a.client.GetPosition(ctx, symbol)
+}
+
+// ClosePosition 포지션 청산
+func (a *Adapter) ClosePosition(symbol string, side exchange.PositionSide) error {
+	ctx := context.Background()
+	result, err := a.client.ClosePosition(ctx, symbol)
+	if err != nil {
+		return err
+	}
+	if !result.Success {
+		return fmt.Errorf("포지션 청산 실패: %s", result.Message)
+	}
+	return nil
 }
 
 // IsUnifiedAccount 이 거래소는 통합 계정이 아님

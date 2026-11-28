@@ -16,7 +16,7 @@ import {
   TakeSnapshotNow,
 } from '../../wailsjs/go/main/App'
 
-const REFRESH_INTERVAL_MS = 5000
+const REFRESH_INTERVAL_MS = 30000
 
 function fmtUSD(val: number): string {
   if (Math.abs(val) >= 1000) {

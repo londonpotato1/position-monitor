@@ -1,6 +1,7 @@
-# Position Monitor — exchange enable/disable.
+# Position Monitor — exchange enable/disable and options.
 # Copy this file to `config.yaml` and toggle exchanges you want to monitor.
 # API keys are read from `.env` (see `.env.example`).
+# Never put API keys / secrets / passphrases here — the app refuses to start if it finds them.
 
 # Korean exchanges (spot only)
 upbit:
@@ -36,7 +37,36 @@ position:
   refresh_interval: 5         # seconds between auto-refresh
   hide_small_threshold: 1.0   # hide unmatched positions worth less than $1
 
-# Optional Telegram liquidation alerts (read at startup — restart after changing).
-# Bot token / chat ID are read from `.env` (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID).
+# Optional Telegram alerts. `enabled` can also be switched in Settings while running
+# (Settings saves it back to this file). Bot token / chat ID are read from `.env`
+# (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID) at startup and are never written here.
 telegram:
   enabled: false
+  on_close: false
+  on_rule_trigger: false
+  on_unmatched_alert: false
+  daily_summary: false
+
+logging:
+  level: info
+  file: logs/position_manager.log   # empty = console only
+
+# Optional Google Sheets export. credentials_file = path to your service-account JSON
+# (keep it outside the repository). Off by default.
+google_sheets:
+  enabled: false
+  credentials_file: ""
+  spreadsheet_id: ""
+
+# ── Close (only used when you close positions; needs trade-enabled keys) ──
+# Orderbook-walk close sizing. Off by default.
+close_walk:
+  enabled: false
+  absorption_rate: 40.0
+  immediate_slippage_cap_pct: 0.5
+  stale_threshold_ms: 2000
+
+parallel_market_order: true     # overseas↔overseas pairs: send both legs at once
+market_order_timeout_ms: 5000
+rollback_retries: 2             # retries to revert a one-sided fill
+maxSlippagePct: 0.3             # unmatched close: block if orderbook-walk average is worse than best price by more than this (%)

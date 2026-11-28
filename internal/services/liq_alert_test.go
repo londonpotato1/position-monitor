@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,7 +12,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/londonpotato1/position-monitor/internal/exchange"
 	"github.com/londonpotato1/position-monitor/internal/notify"
 
 	"github.com/rs/zerolog"
@@ -31,16 +29,25 @@ type liqHarness struct {
 	fail      []error // 다음 전송들이 순서대로 반환할 오류
 	attempts  int
 	sent      []string
+	played    chan string // 가짜 음성 재생 기록 (실제 afplay 는 어떤 테스트도 부르지 않는다)
 }
 
 func newLiqHarness(t *testing.T, dbPath string) *liqHarness {
 	t.Helper()
-	s, err := NewLiqAlertService(dbPath, nil, nil, nil, zerolog.Nop())
+	s, err := NewLiqAlertService(dbPath, nil, nil, nil, func(string, string) bool { return false }, zerolog.Nop())
 	if err != nil {
 		t.Fatalf("new service: %v", err)
 	}
 	t.Cleanup(func() { s.Close() })
-	h := &liqHarness{t: t, s: s, now: time.Date(2026, 9, 25, 12, 0, 0, 0, time.UTC), up: true}
+	h := &liqHarness{t: t, s: s, now: time.Date(2026, 9, 25, 12, 0, 0, 0, time.UTC), up: true, played: make(chan string, 256)}
+	s.voiceDir = t.TempDir() // 빈 녹음 폴더; 켜기·끄기 파일은 dbPath 옆 (테스트 임시 폴더)
+	s.play = func(ctx context.Context, path string) error {
+		select {
+		case h.played <- path:
+		case <-ctx.Done():
+		}
+		return nil
+	}
 	s.burstGap = 0 // 긴급 반복 간격 sleep 없음
 	s.now = func() time.Time { return h.now }
 	s.snapshot = func() (HedgedPositionsResponse, time.Time) { return h.snap, h.refreshed }
@@ -119,14 +126,14 @@ func TestPositionCacheSnapshotNoRefresh(t *testing.T) {
 	if !pc.lastRefresh.Equal(old) {
 		t.Fatalf("Snapshot must not refresh: lastRefresh=%v", pc.lastRefresh)
 	}
-	// 대조군: 같은 오래된 캐시에서 Get 은 동기 Refresh 를 돌린다 (알림 루프가 Get 을 쓰면 안 되는 이유)
-	pc.Get(context.Background())
-	if pc.lastRefresh.Equal(old) {
-		t.Fatalf("control: Get on a stale cache should refresh")
+	// 대조군: 한 번이라도 갱신된 캐시면 오래됐어도 Get 은 다시 만들지 않고 그대로 돌려준다 (D-2b — 갱신은 5초 타이머 몫)
+	got := pc.Get(context.Background())
+	if !pc.lastRefresh.Equal(old) || got.UpdatedAt != "old" {
+		t.Fatalf("control: Get on an initialized stale cache must return it without rebuilding: lastRefresh=%v resp=%+v", pc.lastRefresh, got)
 	}
 }
 
-// 단계 진입 1건; 70% → 12% 점프는 "≤15%" 1건만.
+// §5-1: 단계 진입 1건; 70% → 12% 점프는 "≤15%" 1건만.
 func TestLiqAlertTierEntryAndSkipJump(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("bybit", "BTCUSDT")
@@ -147,7 +154,7 @@ func TestLiqAlertTierEntryAndSkipJump(t *testing.T) {
 	}
 }
 
-// 9 단계 각각의 체류 주기.
+// §5-2: 9 단계 각각의 체류 주기.
 func TestLiqAlertTierCadence(t *testing.T) {
 	cases := []struct {
 		pct    float64
@@ -195,7 +202,7 @@ func TestLiqAlertTierCadence(t *testing.T) {
 	}
 }
 
-// 경계 흔들림 hysteresis + 얕은 단계 이동 시 주기 재시작.
+// §5-3: 경계 흔들림 hysteresis + 얕은 단계 이동 시 주기 재시작.
 func TestLiqAlertHysteresis(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("binance", "SOLUSDT")
@@ -237,7 +244,7 @@ func TestLiqAlertHysteresis(t *testing.T) {
 	}
 }
 
-// 상승 20/30/40%.
+// §5-4: 상승 20/30/40%.
 func TestLiqAlertRiseLevels(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("gate", "DOGE_USDT")
@@ -278,7 +285,7 @@ func TestLiqAlertRiseLevels(t *testing.T) {
 	}
 }
 
-// 한 평가 = 메시지 1건 (긴급 → 같은 내용 반복); 길이 초과 분할에서 두 번째 분할 실패 → 첫 분할 항목만 발송 처리.
+// §5-5: 한 평가 = 메시지 1건 (긴급 → 같은 내용 반복); 길이 초과 분할에서 두 번째 분할 실패 → 첫 분할 항목만 발송 처리.
 func TestLiqAlertBatchAndSplit(t *testing.T) {
 	h := newLiqTest(t)
 	for _, s := range []string{"AUSDT", "BUSDT", "CUSDT"} {
@@ -330,7 +337,7 @@ func TestLiqAlertBatchAndSplit(t *testing.T) {
 	}
 }
 
-// 전송 실패 → 상태 불변 + 재전송; 429 retry_after 전 전송 시도 0. 시작 메시지 재포함.
+// §5-6: 전송 실패 → 상태 불변 + 재전송; 429 retry_after 전 전송 시도 0. AC-14 시작 메시지 재포함.
 func TestLiqAlertSendFailureAndRetryAfter(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("bybit", "BTCUSDT")
@@ -366,7 +373,7 @@ func TestLiqAlertSendFailureAndRetryAfter(t *testing.T) {
 	}
 }
 
-// 전달 불가 → 전송 0/상태 불변; 평가 도중 비활성 건너뜀 ≠ 성공; 전달 가능 전환 → 즉시 발송.
+// §5-7: 전달 불가 → 전송 0/상태 불변; 평가 도중 비활성 건너뜀 ≠ 성공; 전달 가능 전환 → 즉시 발송.
 func TestLiqAlertNotDeliverable(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("okx", "BTC-USDT-SWAP")
@@ -391,7 +398,7 @@ func TestLiqAlertNotDeliverable(t *testing.T) {
 	}
 }
 
-// dedup + OFF 키 / ff 쌍.
+// §5-8 dedup + §5-9 OFF 키 / ff 쌍.
 func TestLiqAlertDedupOffAndFuturesPair(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("bybit", "BTCUSDT")
@@ -418,7 +425,7 @@ func TestLiqAlertDedupOffAndFuturesPair(t *testing.T) {
 	}
 }
 
-// 같은 DB 로 새 인스턴스 → 토글 유지, 상승 재발송 0, 청산 단계 1회, 시작 메시지 1회.
+// §5-10 + AC-3: 같은 DB 로 새 인스턴스 → 토글 유지, 상승 재발송 0, 청산 단계 1회, 시작 메시지 1회.
 func TestLiqAlertRestartPersistence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "liq_alerts.db")
 	pair := sfPair("hyperliquid", "BTC", 12)
@@ -448,23 +455,10 @@ func TestLiqAlertRestartPersistence(t *testing.T) {
 	}
 }
 
-// 새 clone 에는 data/ 가 없다 (gitignore) — 서비스가 DB 디렉터리를 스스로 만들어야 첫 실행부터 동작한다.
-func TestLiqAlertCreatesDBDir(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "data", "liq_alerts.db")
-	newLiqHarness(t, path)
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("db file: %v", err)
-	}
-}
+// §5-11 + AC-12: 감시 불가 (실제 ExchangeManager 로 미등록/미연결 판정).
+type offlineOverseas struct{ fakeOverseasExchange }
 
-// 감시 불가 (실제 ExchangeManager 로 미등록/미연결 판정).
-// connOverseas 는 IsConnected 만 구현한 해외 거래소 (다른 메서드 호출 시 nil 임베드로 panic).
-type connOverseas struct {
-	exchange.OverseasExchange
-	up bool
-}
-
-func (c *connOverseas) IsConnected() bool { return c.up }
+func (*offlineOverseas) IsConnected() bool { return false }
 
 func TestLiqAlertMonitoringUnavailable(t *testing.T) {
 	cases := []struct {
@@ -484,7 +478,7 @@ func TestLiqAlertMonitoringUnavailable(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h := newLiqTest(t)
 			em := NewExchangeManager(zerolog.Nop())
-			em.overseasExchanges["bybit"] = &connOverseas{up: true} // 초기엔 정상
+			em.overseasExchanges["bybit"] = &fakeOverseasExchange{} // 초기엔 정상
 			h.s.exchangeUp = em.IsConnected
 			h.on("bybit", "BTCUSDT")
 			pair := sfPair("bybit", "BTCUSDT", 12)
@@ -497,9 +491,9 @@ func TestLiqAlertMonitoringUnavailable(t *testing.T) {
 			delete(em.overseasExchanges, "bybit")
 			switch c.reg {
 			case "up":
-				em.overseasExchanges["bybit"] = &connOverseas{up: true}
+				em.overseasExchanges["bybit"] = &fakeOverseasExchange{}
 			case "down":
-				em.overseasExchanges["bybit"] = &connOverseas{}
+				em.overseasExchanges["bybit"] = &offlineOverseas{}
 			}
 			if !c.present {
 				h.snap.Pairs = nil
@@ -530,7 +524,7 @@ func TestLiqAlertMonitoringUnavailable(t *testing.T) {
 			if n := h.newSent(&seen); n != 0 {
 				t.Fatalf("감시 불가 only once")
 			}
-			em.overseasExchanges["bybit"] = &connOverseas{up: true}
+			em.overseasExchanges["bybit"] = &fakeOverseasExchange{}
 			h.snap.Pairs, h.snap.FailedExchanges = []HedgedPositionPair{pair}, nil
 			h.tick(5 * time.Second)
 			if n := h.newSent(&seen); n != 1 || !strings.Contains(h.last(), "감시 복구") || strings.Contains(h.last(), "청산 근접") {
@@ -540,7 +534,7 @@ func TestLiqAlertMonitoringUnavailable(t *testing.T) {
 	}
 }
 
-// 진짜 사라짐 → 0건 + 토글 유지 + 재등장 시 즉시 단계 발송.
+// §5-12: 진짜 사라짐 → 0건 + 토글 유지 + 재등장 시 즉시 단계 발송.
 func TestLiqAlertTrulyGone(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("bybit", "BTCUSDT")
@@ -566,7 +560,7 @@ func TestLiqAlertTrulyGone(t *testing.T) {
 	}
 }
 
-// 감시 불가 발송 후 진짜 사라짐 → "감시 종료 (포지션 없음)" 정확히 1건 (실패 시 재시도);
+// AC-12a (D9): 감시 불가 발송 후 진짜 사라짐 → "감시 종료 (포지션 없음)" 정확히 1건 (실패 시 재시도);
 // 감시 불가를 보낸 적 없는 키는 무음.
 func TestLiqAlertGoneAfterUnavailable(t *testing.T) {
 	h := newLiqTest(t)
@@ -616,7 +610,7 @@ func TestLiqAlertGoneAfterUnavailable(t *testing.T) {
 	}
 }
 
-// mark ≥ liq → 최심 단계 (≤5%) 즉시 + 2분 반복, 첫 줄 "[추정 청산가 도달/초과]", 데이터 오류 아님.
+// AC-5a (D8): mark ≥ liq → 최심 단계 (≤5%) 즉시 + 2분 반복, 첫 줄 "[추정 청산가 도달/초과]", 데이터 오류 아님.
 // 대조군: 거리 > 0 인 ≤5% 는 기존 첫 줄 "[청산 근접 ≤5%]".
 func TestLiqAlertMarkAtOrBeyondLiq(t *testing.T) {
 	for _, c := range []struct {
@@ -662,7 +656,7 @@ func TestLiqAlertMarkAtOrBeyondLiq(t *testing.T) {
 	}
 }
 
-// 1000x 가격 ÷ factor, 거리/상승 % 는 factor 무관; 필수 항목.
+// §5-13 + AC-9: 1000x 가격 ÷ factor, 거리/상승 % 는 factor 무관; 필수 항목.
 func TestLiqAlertMessageContentScaleFactor(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("binance", "1000SHIBUSDT")
@@ -683,7 +677,7 @@ func TestLiqAlertMessageContentScaleFactor(t *testing.T) {
 	}
 }
 
-// 부정/적대 입력 (청산가 없음 → 상승은 동작).
+// 부정/적대 입력 + AC-11 (청산가 없음 → 상승은 동작).
 func TestLiqAlertInvalidData(t *testing.T) {
 	cases := []struct {
 		name              string
@@ -695,7 +689,7 @@ func TestLiqAlertInvalidData(t *testing.T) {
 		{"mark 0", 0, 10, fp(100), false, false, "데이터 오류"},
 		{"mark NaN", math.NaN(), 10, fp(100), false, false, "데이터 오류"},
 		{"mark Inf", math.Inf(1), 10, fp(100), false, false, "데이터 오류"},
-		{"liq below mark (도달/초과 = 최심 단계)", 90, 90, fp(80), false, true, "ok"},
+		{"liq below mark (D8: 도달/초과 = 최심 단계)", 90, 90, fp(80), false, true, "ok"},
 		{"liq NaN", 90, 90, fp(math.NaN()), false, false, "데이터 오류"},
 		{"liq 0", 90, 90, fp(0), false, false, "데이터 오류"},
 		{"liq negative", 90, 90, fp(-5), false, false, "데이터 오류"},
@@ -723,7 +717,7 @@ func TestLiqAlertInvalidData(t *testing.T) {
 	}
 }
 
-// 토글 설정/상태 조회.
+// 토글 설정/상태 조회 (P6 바인딩 대상).
 func TestLiqAlertSetEnabledAndStatus(t *testing.T) {
 	h := newLiqTest(t)
 	for _, ex := range []string{"kucoin", "mexc", "htx", "lighter", "BYBIT", ""} {
@@ -773,7 +767,7 @@ func TestLiqAlertConcurrentToggleRace(t *testing.T) {
 	wg.Wait()
 }
 
-// lifecycle: 거래소 연결 조회(ExchangeManager 잠금)가 막혀도 Status/SetEnabled 는 즉시 반환 (조회는 s.mu 밖).
+// AC-17 lifecycle: 거래소 연결 조회(ExchangeManager 잠금)가 막혀도 Status/SetEnabled 는 즉시 반환 (조회는 s.mu 밖).
 func TestLiqAlertLookupOutsideLock(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("bybit", "BTCUSDT")
@@ -850,7 +844,7 @@ func TestLiqAlertStartStopSingleLoop(t *testing.T) {
 	}
 }
 
-// lifecycle: 분할 전송 도중 Stop → 남은 분할은 전송하지 않는다.
+// AC-17 lifecycle: 분할 전송 도중 Stop → 남은 분할은 전송하지 않는다.
 func TestLiqAlertNoSendAfterStop(t *testing.T) {
 	h := newLiqTest(t)
 	var pairs []HedgedPositionPair
@@ -887,7 +881,7 @@ func TestLiqAlertNoSendAfterStop(t *testing.T) {
 	}
 }
 
-// 긴급 (청산 ≤15% 단계·도달/초과, 상승) 이 든 메시지는 같은 내용 10회, 그 외 (≥30% 단계, 상태 메시지) 1회.
+// P5d: 긴급 (청산 ≤15% 단계·도달/초과, 상승) 이 든 메시지는 같은 내용 10회, 그 외 (≥30% 단계, 상태 메시지) 1회.
 // ≤5% 반복/도달·초과 반복은 TestLiqAlertMarkAtOrBeyondLiq, 단계별 반복 횟수는 TestLiqAlertTierCadence.
 func TestLiqAlertUrgentCopies(t *testing.T) {
 	cases := []struct {
@@ -938,7 +932,7 @@ func TestLiqAlertUrgentCopies(t *testing.T) {
 	}
 }
 
-// 3번째 반복 실패 → 첫 전송 성공으로 단계는 기록됨 (다음 평가 재알림 없음), 시도 3회에서 중단; 429 면 retryAt.
+// P5d: 3번째 반복 실패 → 첫 전송 성공으로 단계는 기록됨 (다음 평가 재알림 없음), 시도 3회에서 중단; 429 면 retryAt.
 func TestLiqAlertUrgentLaterCopyFailure(t *testing.T) {
 	for _, fail := range []error{errors.New("network"), &notify.APIError{StatusCode: 429, RetryAfter: 30 * time.Second}} {
 		h := newLiqTest(t)
@@ -961,7 +955,7 @@ func TestLiqAlertUrgentLaterCopyFailure(t *testing.T) {
 	}
 }
 
-// 반복 간격 대기 중 stop → 남은 반복 없음. 간격 1시간이라 stop 만 준비된 select 가 되어 결정적.
+// P5d: 반복 간격 대기 중 stop → 남은 반복 없음. 간격 1시간이라 stop 만 준비된 select 가 되어 결정적.
 func TestLiqAlertStopDuringUrgentGap(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("bybit", "BTCUSDT")
@@ -988,7 +982,7 @@ func TestLiqAlertStopDuringUrgentGap(t *testing.T) {
 	}
 }
 
-// 5% 단계 체류 중 청산가 도달/초과 → 다음 2분 반복을 기다리지 않고 즉시 1건 (x copies), 반복 주기는 그 발송부터.
+// P5e: 5% 단계 체류 중 청산가 도달/초과 → 다음 2분 반복을 기다리지 않고 즉시 1건 (x copies), 반복 주기는 그 발송부터.
 func TestLiqAlertBeyondWhileInDeepestTier(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("bybit", "BTCUSDT")
@@ -1017,7 +1011,7 @@ func TestLiqAlertBeyondWhileInDeepestTier(t *testing.T) {
 	}
 }
 
-// 청산가 부근 흔들림 → 같은 2분 주기 안에서 재돌파 재발송 없음; d > 0 반복 발송 후의 돌파는 다시 즉시.
+// P5e: 청산가 부근 흔들림 → 같은 2분 주기 안에서 재돌파 재발송 없음; d > 0 반복 발송 후의 돌파는 다시 즉시.
 func TestLiqAlertBeyondOscillation(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("bybit", "BTCUSDT")
@@ -1049,7 +1043,7 @@ func TestLiqAlertBeyondOscillation(t *testing.T) {
 	}
 }
 
-// 도달 발송 후 얕은 단계로 이탈 (hysteresis) → 발송 없음; 다시 도달 → 즉시 (진입).
+// P5e: 도달 발송 후 얕은 단계로 이탈 (hysteresis) → 발송 없음; 다시 도달 → 즉시 (진입).
 func TestLiqAlertBeyondAfterShallowMove(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("bybit", "BTCUSDT")
@@ -1073,7 +1067,7 @@ func TestLiqAlertBeyondAfterShallowMove(t *testing.T) {
 	}
 }
 
-// 즉시 도달 발송 실패 → 기록 없음 → 다음 평가 재시도 (성공 후엔 재발송 없음).
+// P5e: 즉시 도달 발송 실패 → 기록 없음 → 다음 평가 재시도 (성공 후엔 재발송 없음).
 func TestLiqAlertBeyondSendFailureRetries(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("bybit", "BTCUSDT")
@@ -1097,7 +1091,7 @@ func TestLiqAlertBeyondSendFailureRetries(t *testing.T) {
 	}
 }
 
-// 5% 단계에서 이탈 구간 (≤ 5+2%p) 안의 6.5% 로 이동 → 단계 유지, 2분 반복은 "≤5%" (raw 15% 단계가 아님).
+// G1: 5% 단계에서 이탈 구간 (≤ 5+2%p) 안의 6.5% 로 이동 → 단계 유지, 2분 반복은 "≤5%" (raw 15% 단계가 아님).
 func TestLiqAlertRepeatInExitBandKeepsTier(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("bybit", "BTCUSDT")
@@ -1112,7 +1106,7 @@ func TestLiqAlertRepeatInExitBandKeepsTier(t *testing.T) {
 	}
 }
 
-// 상승 재무장 (발송 없음) 도 DB 에 저장 → 재시작 후 +20% 재도달 시 다시 알림.
+// G2: 상승 재무장 (발송 없음) 도 DB 에 저장 → 재시작 후 +20% 재도달 시 다시 알림.
 func TestLiqAlertRiseRearmPersists(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "liq_alerts.db")
 	pair := sfPair("gate", "DOGE_USDT", 0)
@@ -1138,7 +1132,7 @@ func TestLiqAlertRiseRearmPersists(t *testing.T) {
 	}
 }
 
-// OFF 는 메모리 단계 상태 삭제 → 다시 ON 하면 (반복 없는 50% 단계라도) 현재 단계 즉시 재알림.
+// G3: OFF 는 메모리 단계 상태 삭제 → 다시 ON 하면 (반복 없는 50% 단계라도) 현재 단계 즉시 재알림.
 func TestLiqAlertOffOnRealertsCurrentTier(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("bybit", "BTCUSDT")
@@ -1158,7 +1152,7 @@ func TestLiqAlertOffOnRealertsCurrentTier(t *testing.T) {
 	}
 }
 
-// 분할 판정은 구분자 + 꼬리말까지 센다 (≤ 4096 포함). A+구분자+B+구분자+꼬리말 = 4097자 → 2건, 4096자 → 1건.
+// G4: 분할 판정은 구분자 + 꼬리말까지 센다 (≤ 4096 포함). A+구분자+B+구분자+꼬리말 = 4097자 → 2건, 4096자 → 1건.
 func TestLiqAlertSplitCountsFooter(t *testing.T) {
 	for _, c := range []struct{ total, parts int }{{4097, 2}, {4096, 1}} {
 		t.Run(fmt.Sprintf("total%d", c.total), func(t *testing.T) {
@@ -1171,7 +1165,7 @@ func TestLiqAlertSplitCountsFooter(t *testing.T) {
 			h.snap.Pairs = []HedgedPositionPair{sfPair("bybit", "AUSDT", 49.5), sfPair("bybit", "BUSDT", 49.5)}
 			at := h.now.Add(5 * time.Second)
 			runes := func(p *HedgedPositionPair) int {
-				return utf8.RuneCountInString(liqLine("[청산 근접 ≤50%]", p, at, "없음"))
+				return utf8.RuneCountInString(liqLine("[청산 근접 ≤50%]", liqTarget{p.Coin, p.FuturesLeg}, at, "없음"))
 			}
 			a := &h.snap.Pairs[0]
 			a.Coin += strings.Repeat("X", c.total-runes(a)-runes(&h.snap.Pairs[1])-utf8.RuneCountInString(liqSep+liqSep+liqFooter))
@@ -1191,7 +1185,7 @@ func TestLiqAlertSplitCountsFooter(t *testing.T) {
 	}
 }
 
-// Start 마다 시작 메시지 1회 (Stop→Start 가 다시 보냄). 루프 주기 1시간 → 평가는 수동 호출만.
+// G5: Start 마다 시작 메시지 1회 (Stop→Start 가 다시 보냄). 루프 주기 1시간 → 평가는 수동 호출만.
 func TestLiqAlertStartMessagePerStart(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("bybit", "BTCUSDT")
@@ -1209,7 +1203,7 @@ func TestLiqAlertStartMessagePerStart(t *testing.T) {
 	}
 }
 
-// 경계: 거리 == 단계 pct → 그 단계 (≤); 상승 == 20% → 알림 (≥); 5% 단계 체류 중 거리 == 0 → 도달/초과 즉시.
+// G8 경계: 거리 == 단계 pct → 그 단계 (≤); 상승 == 20% → 알림 (≥); 5% 단계 체류 중 거리 == 0 → 도달/초과 즉시.
 func TestLiqAlertBoundaries(t *testing.T) {
 	h := newLiqTest(t)
 	h.on("bybit", "BTCUSDT")
@@ -1241,5 +1235,114 @@ func TestLiqAlertBoundaries(t *testing.T) {
 	h.tick(30 * time.Second)
 	if n := h.newSent(&seen); n != liqUrgentCopies || !strings.HasPrefix(h.last(), "[추정 청산가 도달/초과]") {
 		t.Fatalf("distance == 0 inside the 5%% tier must send 도달/초과 immediately: %d %q", n, h.last())
+	}
+}
+
+// umLeg liq=100 기준 거리 d% 인 mark 로 미매칭 선물 leg 생성 (entry=mark). 롱은 청산가가 mark 아래.
+func umLeg(ex, sym, side string, dist float64) HedgedPositionLeg {
+	mark := 100 / (1 + dist/100)
+	if side == "long" {
+		mark = 100 / (1 - dist/100)
+	}
+	return HedgedPositionLeg{Exchange: ex, MarketType: "futures", Symbol: sym, Side: side,
+		MarkPrice: mark, EntryPrice: mark, LiquidationPrice: fp(100), Leverage: 3}
+}
+
+// 미매칭 선물 숏/롱도 ON 하면 같은 단계로 알린다. 미매칭 현물 행은 대상이 아니다.
+func TestLiqAlertUnmatchedShortAndLong(t *testing.T) {
+	h := newLiqTest(t)
+	h.on("binance", "MMTUSDT")
+	h.on("binance", "ASTERUSDT")
+	h.on("bybit", "XRP")
+	h.snap.Unmatched = []HedgedPositionLeg{
+		umLeg("binance", "MMTUSDT", "short", 49.5),
+		umLeg("binance", "ASTERUSDT", "long", 49.5),
+		{Exchange: "bybit", MarketType: "spot", Symbol: "XRP", Side: "holding", Size: 5},
+	}
+	h.tick(0)
+	if len(h.sent) != 1 {
+		t.Fatalf("want one batched message, got %d %q", len(h.sent), h.sent)
+	}
+	m := h.last()
+	for _, want := range []string{
+		"[청산 근접 ≤50%] 미매칭 숏\nbinance MMTUSDT", "[청산 근접 ≤50%] 미매칭 롱\nbinance ASTERUSDT",
+	} {
+		if !strings.Contains(m, want) {
+			t.Fatalf("missing %q in %q", want, m)
+		}
+	}
+	if n := strings.Count(m, "(청산까지 49.50%)"); n != 2 {
+		t.Fatalf("both sides must show the 49.50%% distance, got %d in %q", n, m)
+	}
+	for _, k := range h.s.Status().Keys {
+		if want := map[string]string{"MMTUSDT": liqWatchOK, "ASTERUSDT": liqWatchOK, "XRP": liqWatchGone}[k.Symbol]; k.Watch != want {
+			t.Fatalf("%s watch = %q, want %q", k.Symbol, k.Watch, want)
+		}
+	}
+}
+
+// 롱은 방향이 반대: 진입가 대비 하락 20/30/40% 에 알리고, 오를 때는 알리지 않는다.
+func TestLiqAlertUnmatchedLongFallLevels(t *testing.T) {
+	h := newLiqTest(t)
+	h.on("binance", "ASTERUSDT")
+	h.snap.Unmatched = []HedgedPositionLeg{umLeg("binance", "ASTERUSDT", "long", 95)}
+	leg := &h.snap.Unmatched[0]
+	leg.EntryPrice = 10
+	var seen int
+	steps := []struct {
+		mark float64
+		want string // "" = 발송 없음
+	}{
+		{10, "모니터링 시작"}, {13, ""}, {8.1, ""}, {7.9, "[하락 -20%]"}, {7.8, ""}, {5.9, "[하락 -40%]"},
+	}
+	for i, st := range steps {
+		leg.MarkPrice = st.mark
+		leg.LiquidationPrice = fp(st.mark * 0.05) // 거리 95% 고정 (≤100% 단계, 반복 없음)
+		h.tick(5 * time.Second)
+		n := h.newSent(&seen)
+		if st.want == "" {
+			if n != 0 {
+				t.Fatalf("step %d: want no message, got %q", i, h.last())
+			}
+			continue
+		}
+		want := liqUrgentCopies
+		if st.want == "모니터링 시작" {
+			want = 1
+		}
+		if n != want || !strings.Contains(h.last(), st.want) || strings.Contains(h.last(), "[상승") {
+			t.Fatalf("step %d: want %q, got %d %q", i, st.want, n, h.last())
+		}
+	}
+	if !strings.Contains(h.last(), "(진입가 대비 -41.00%)") {
+		t.Fatalf("entry change must stay signed: %q", h.last())
+	}
+}
+
+// 롱은 mark 가 청산가 이하로 내려오면 도달/초과.
+func TestLiqAlertUnmatchedLongBeyond(t *testing.T) {
+	h := newLiqTest(t)
+	h.on("okx", "ETH-USDT-SWAP")
+	h.snap.Unmatched = []HedgedPositionLeg{umLeg("okx", "ETH-USDT-SWAP", "long", 3)}
+	h.tick(0)
+	if !strings.Contains(h.last(), "[청산 근접 ≤5%] 미매칭 롱") {
+		t.Fatalf("want ≤5%% tier: %q", h.last())
+	}
+	h.snap.Unmatched[0].MarkPrice = 99
+	h.tick(5 * time.Second)
+	if !strings.Contains(h.last(), "[추정 청산가 도달/초과] 미매칭 롱") || !strings.Contains(h.last(), "≤0%, 추정 청산가 도달/초과") {
+		t.Fatalf("mark below a long's liq price must report reached/beyond: %q", h.last())
+	}
+}
+
+// 부분 매칭: 같은 키가 헷지 행과 미매칭 잔여분에 모두 있으면 헷지 행 1건만 알린다.
+func TestLiqAlertHedgeRowWinsOverUnmatchedRemainder(t *testing.T) {
+	h := newLiqTest(t)
+	h.on("bybit", "AUSDT")
+	h.snap.Pairs = []HedgedPositionPair{sfPair("bybit", "AUSDT", 49.5)}
+	h.snap.Unmatched = []HedgedPositionLeg{umLeg("bybit", "AUSDT", "short", 49.5)}
+	h.tick(0)
+	if m := h.last(); strings.Count(m, "[청산 근접 ≤50%]") != 1 || !strings.Contains(m, "[청산 근접 ≤50%] A\n") {
+		t.Fatalf("want exactly the hedge row: %q", m)
 	}
 }

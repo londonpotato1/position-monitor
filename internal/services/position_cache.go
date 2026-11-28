@@ -27,7 +27,7 @@ var stablecoins = map[string]bool{
 	"TUSD": true, "FDUSD": true, "USDE": true, "DAI": true, "USDP": true,
 }
 
-// 거래소가 TradFi 로 분류하지만 예외로 암호화폐처럼 매칭하는 토큰 —
+// 거래소가 TradFi 로 분류하지만 사용자 결정으로 암호화폐처럼 매칭하는 토큰 —
 // 금 토큰 PAXG·XAUT (Gate 원자재, Bitget RWA), USDC (Gate 외환).
 var tradFiExempt = map[string]bool{"PAXG": true, "XAUT": true, "USDC": true}
 
@@ -79,10 +79,12 @@ type HedgedPositionsResponse struct {
 // PositionCache 포지션 캐시 서비스
 type PositionCache struct {
 	exchangeMgr     *ExchangeManager
+	refreshMu       sync.Mutex // full rebuild 상호배제 (조회~커밋). 잠금 순서: refreshMu → mu, 반대 금지
 	mu              sync.RWMutex
 	cached          HedgedPositionsResponse
-	lastRefresh     time.Time
-	lastTrigger     time.Time
+	lastRefresh     time.Time               // full 커밋 시각만 (거래소별 커밋은 앞당기지 않는다)
+	lastTrigger     map[string]time.Time    // 거래소별 debounce (mu 보호)
+	raw             map[string]*exchangeRaw // 거래소별 마지막 수집 입력 (mu 보호, 통째로 교체만 한다)
 	refreshInterval time.Duration
 	logger          zerolog.Logger
 	wsManager       *gap.Manager // WS 구독 관리 (nil 허용)
@@ -97,23 +99,32 @@ func (pc *PositionCache) SetWSManager(m *gap.Manager) {
 func NewPositionCache(exchangeMgr *ExchangeManager, refreshInterval time.Duration, logger zerolog.Logger) *PositionCache {
 	return &PositionCache{
 		exchangeMgr:     exchangeMgr,
+		lastTrigger:     make(map[string]time.Time),
+		raw:             make(map[string]*exchangeRaw),
 		refreshInterval: refreshInterval,
 		logger:          logger.With().Str("component", "position_cache").Logger(),
 	}
 }
 
-// Get 캐시된 포지션 반환 (만료 시 새로고침)
+// Get 캐시된 포지션 반환 — 오래됐다고 다시 만들지 않는다 (갱신은 5초 타이머 몫).
+// 첫 full rebuild 커밋 전에만 그것을 기다리고, 아무도 돌리지 않았으면 직접 1회 만든다.
 func (pc *PositionCache) Get(ctx context.Context) HedgedPositionsResponse {
 	pc.mu.RLock()
-	if time.Since(pc.lastRefresh) < pc.refreshInterval {
-		resp := pc.cached
-		pc.mu.RUnlock()
+	resp, ready := pc.cached, !pc.lastRefresh.IsZero()
+	pc.mu.RUnlock()
+	if ready {
 		return resp
 	}
+
+	// pc.mu 를 놓은 뒤 refreshMu 를 기다린다 (쥔 채 기다리면 커밋과 교착)
+	pc.refreshMu.Lock()
+	defer pc.refreshMu.Unlock()
+	pc.mu.RLock()
+	ready = !pc.lastRefresh.IsZero()
 	pc.mu.RUnlock()
-
-	pc.Refresh(ctx)
-
+	if !ready {
+		pc.rebuild(ctx, true, "")
+	}
 	pc.mu.RLock()
 	defer pc.mu.RUnlock()
 	return pc.cached
@@ -127,17 +138,11 @@ func (pc *PositionCache) Snapshot() (HedgedPositionsResponse, time.Time) {
 	return pc.cached, pc.lastRefresh
 }
 
-// Refresh 캐시 강제 새로고침
+// Refresh 캐시 강제 새로고침 — 도는 full rebuild 가 있으면 끝나길 기다린 뒤 자기 것을 돌린다 (호출 뒤 시작한 조회 보장).
 func (pc *PositionCache) Refresh(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-
-	resp := pc.buildResponse(ctx)
-
-	pc.mu.Lock()
-	pc.cached = resp
-	pc.lastRefresh = time.Now()
-	pc.mu.Unlock()
+	pc.refreshMu.Lock()
+	defer pc.refreshMu.Unlock()
+	pc.rebuild(ctx, true, "")
 }
 
 // StartAutoRefresh 백그라운드 자동 갱신 시작
@@ -158,17 +163,17 @@ func (pc *PositionCache) StartAutoRefresh(ctx context.Context) {
 	}
 }
 
-// TriggerRefresh 외부 이벤트(WS 등)로부터 즉시 새로고침 요청
-// 연속 호출 시 debounce (500ms 내 중복 무시)
-func (pc *PositionCache) TriggerRefresh(ctx context.Context) {
+// TriggerRefresh 외부 이벤트(WS 등)를 보낸 거래소만 즉시 다시 조회 — full rebuild 를 기다리지도 막지도 않는다.
+// 거래소별 debounce (같은 거래소 500ms 내 중복 무시, 다른 거래소 이벤트는 삼키지 않는다)
+func (pc *PositionCache) TriggerRefresh(ctx context.Context, exchangeName string) {
 	pc.mu.Lock()
-	if time.Since(pc.lastTrigger) < 500*time.Millisecond {
+	if time.Since(pc.lastTrigger[exchangeName]) < 500*time.Millisecond {
 		pc.mu.Unlock()
 		return
 	}
-	pc.lastTrigger = time.Now()
+	pc.lastTrigger[exchangeName] = time.Now()
 	pc.mu.Unlock()
-	go pc.Refresh(ctx)
+	go pc.rebuild(ctx, false, exchangeName)
 }
 
 // spotHolding 현물 보유 정보
@@ -187,34 +192,101 @@ type futuresPos struct {
 	position *exchange.Position
 }
 
-func (pc *PositionCache) buildResponse(ctx context.Context) HedgedPositionsResponse {
+// exchangeRaw 한 거래소의 수집 입력 (현물·선물·실패) 과 그 조회 시작 시각. 저장 뒤엔 고치지 않고 통째로 바꾼다.
+type exchangeRaw struct {
+	started time.Time
+	spots   []spotHolding
+	futures []futuresPos
+	failed  []FailedExchange
+}
+
+// rebuild full=true 면 전체 (호출자가 refreshMu 를 쥔다), 아니면 only 거래소만 조회해 거래소별로 병합·매칭·게시한다.
+// REST·WS 구독은 pc.mu 밖, 병합·매칭·게시만 pc.mu 안 (CPU 만). 거래소마다 조회를 더 늦게 시작한 입력만 남으므로
+// 범위가 다른 rebuild 가 겹쳐도 옛 데이터가 새 데이터를 덮지 않는다. lastRefresh·UpdatedAt 은 full 커밋만 앞당긴다.
+func (pc *PositionCache) rebuild(ctx context.Context, full bool, only string) {
+	names := []string{only}
+	if full {
+		names = pc.exchangeMgr.GetConnectedExchanges()
+	} else {
+		pc.mu.RLock()
+		ready := !pc.lastRefresh.IsZero()
+		pc.mu.RUnlock()
+		if !ready {
+			return // 첫 full rebuild 커밋 전에는 게시하지 않는다 — 그 full 이 모든 거래소를 채운다
+		}
+		pc.logger.Info().Str("exchange", only).Msg("거래소별 갱신")
+	}
+	var domNames, ovsNames []string
+	for _, name := range names {
+		if pc.exchangeMgr.IsDomestic(name) {
+			domNames = append(domNames, name)
+		} else {
+			ovsNames = append(ovsNames, name)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	started := time.Now()
+
 	// 3단계 병렬 수집 (8초 타임아웃 내 12+ API 호출을 순차→병렬)
 	var wg sync.WaitGroup
 	var domesticSpots, overseasSpots []spotHolding
-	var futures []futuresPos
+	var ovsFutures []futuresPos
 	var domFailed, ovsFailed, futFailed []FailedExchange
 
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		domesticSpots, domFailed = pc.collectDomesticSpots(ctx)
+		domesticSpots, domFailed = pc.collectDomesticSpots(ctx, domNames)
 	}()
 	go func() {
 		defer wg.Done()
-		overseasSpots, ovsFailed = pc.collectOverseasSpots(ctx)
+		overseasSpots, ovsFailed = pc.collectOverseasSpots(ctx, ovsNames)
 	}()
 	go func() {
 		defer wg.Done()
-		futures, futFailed = pc.collectOverseasPositions(ctx)
+		ovsFutures, futFailed = pc.collectOverseasPositions(ctx, ovsNames)
 	}()
 	wg.Wait()
 
-	var allFailed []FailedExchange
-	allFailed = append(allFailed, domFailed...)
-	allFailed = append(allFailed, ovsFailed...)
-	allFailed = append(allFailed, futFailed...)
+	// 거래소별로 나눈다 — 조회했지만 아무것도 없는(미연결 포함) 거래소도 빈 항목으로 옛 데이터를 지운다
+	got := make(map[string]*exchangeRaw, len(names))
+	for _, name := range names {
+		got[name] = &exchangeRaw{started: started}
+	}
+	for _, s := range append(domesticSpots, overseasSpots...) {
+		got[s.exchange].spots = append(got[s.exchange].spots, s)
+	}
+	for _, f := range ovsFutures {
+		got[f.exchange].futures = append(got[f.exchange].futures, f)
+	}
+	for _, f := range append(append(domFailed, ovsFailed...), futFailed...) {
+		got[f.Exchange].failed = append(got[f.Exchange].failed, f)
+	}
 
-	spots := append(domesticSpots, overseasSpots...)
+	pc.mu.Lock()
+	if full {
+		for name := range pc.raw {
+			if got[name] == nil {
+				got[name] = &exchangeRaw{started: started} // 이번 full 에 없는 거래소는 비운다 (예전 full 과 같다)
+			}
+		}
+	}
+	for name, r := range got {
+		if old := pc.raw[name]; old == nil || r.started.After(old.started) {
+			pc.raw[name] = r
+		}
+	}
+	// 새 슬라이스로 모은다 — 저장된 항목은 정렬도 하지 않는다
+	var spots []spotHolding
+	var futures []futuresPos
+	allFailed := []FailedExchange{}
+	for _, r := range pc.raw {
+		spots = append(spots, r.spots...)
+		futures = append(futures, r.futures...)
+		allFailed = append(allFailed, r.failed...)
+	}
 
 	// 4. 매칭 전 안정 정렬 (map 순회 비결정성 제거)
 	sort.Slice(spots, func(i, j int) bool {
@@ -232,10 +304,14 @@ func (pc *PositionCache) buildResponse(ctx context.Context) HedgedPositionsRespo
 
 	// 5. 쌍 매칭
 	resp := pc.matchPairs(spots, futures)
-	if allFailed == nil {
-		allFailed = []FailedExchange{}
-	}
 	resp.FailedExchanges = allFailed
+	if full {
+		pc.lastRefresh = time.Now()
+	} else {
+		resp.UpdatedAt = pc.cached.UpdatedAt // 다른 거래소는 그대로라 "모두 이 시각 이상으로 새롭다" 를 지킨다
+	}
+	pc.cached = resp
+	pc.mu.Unlock()
 
 	// 6. 매칭된 쌍 WS 구독 요청 (refcount 기반 — 중복 구독은 내부에서 무시)
 	if pc.wsManager != nil {
@@ -255,16 +331,13 @@ func (pc *PositionCache) buildResponse(ctx context.Context) HedgedPositionsRespo
 			}
 		}
 	}
-
-	return resp
 }
 
-func (pc *PositionCache) collectDomesticSpots(ctx context.Context) ([]spotHolding, []FailedExchange) {
+func (pc *PositionCache) collectDomesticSpots(ctx context.Context, names []string) ([]spotHolding, []FailedExchange) {
 	type result struct {
 		spots []spotHolding
 		fail  *FailedExchange
 	}
-	names := []string{"upbit", "bithumb"}
 	ch := make(chan result, len(names))
 
 	for _, name := range names {
@@ -317,19 +390,10 @@ func (pc *PositionCache) collectDomesticSpots(ctx context.Context) ([]spotHoldin
 	return all, failed
 }
 
-func (pc *PositionCache) collectOverseasSpots(ctx context.Context) ([]spotHolding, []FailedExchange) {
+func (pc *PositionCache) collectOverseasSpots(ctx context.Context, overseasNames []string) ([]spotHolding, []FailedExchange) {
 	type result struct {
 		spots []spotHolding
 		fail  *FailedExchange
-	}
-
-	exchanges := pc.exchangeMgr.GetConnectedExchanges()
-	var overseasNames []string
-	for _, name := range exchanges {
-		if pc.exchangeMgr.IsDomestic(name) {
-			continue
-		}
-		overseasNames = append(overseasNames, name)
 	}
 
 	ch := make(chan result, len(overseasNames))
@@ -383,19 +447,10 @@ func (pc *PositionCache) collectOverseasSpots(ctx context.Context) ([]spotHoldin
 	return all, failed
 }
 
-func (pc *PositionCache) collectOverseasPositions(ctx context.Context) ([]futuresPos, []FailedExchange) {
+func (pc *PositionCache) collectOverseasPositions(ctx context.Context, overseasNames []string) ([]futuresPos, []FailedExchange) {
 	type result struct {
 		positions []futuresPos
 		fail      *FailedExchange
-	}
-
-	exchanges := pc.exchangeMgr.GetConnectedExchanges()
-	var overseasNames []string
-	for _, name := range exchanges {
-		if pc.exchangeMgr.IsDomestic(name) {
-			continue
-		}
-		overseasNames = append(overseasNames, name)
 	}
 
 	ch := make(chan result, len(overseasNames))
@@ -498,7 +553,7 @@ func (pc *PositionCache) matchPairs(spots []spotHolding, futures []futuresPos) H
 		factor  float64 // 1000x 보정 계수
 		domCoin string  // 국내 매칭용 코인명
 		tradFi  bool    // 비암호 선물 (tradFiExempt 제외) — 같은 티커 암호화폐와 짝짓지 않음
-		// 레지스트리가 다른 계약으로 바꾸는 TradFi(예: 바이낸스 CAT→1000CAT) — 이름이 다른 계약을 가리키므로 짝짓지 않음
+		// 레지스트리가 다른 계약으로 바꾸는 TradFi(예: 바이낸스 CAT→1000CAT) — 청산이 엉뚱한 계약을 노리므로 짝짓지 않음
 		remapped bool
 	}
 
@@ -572,9 +627,10 @@ func (pc *PositionCache) matchPairs(spots []spotHolding, futures []futuresPos) H
 				matchIdx = i
 			}
 		}
-		// 같은 코인 선물이 있는데 매칭 실패 시 원인 로그
+		// 같은 코인 선물이 있는데 매칭 실패 시 원인 로그.
+		// 재계산마다 같은 내용이 반복돼 로그 파일의 80%를 차지하므로 Debug.
 		if matchIdx < 0 && hasSameCoin {
-			pc.logger.Warn().
+			pc.logger.Debug().
 				Str("spotCoin", spot.coin).
 				Str("spotExchange", spot.exchange).
 				Str("futSide", sameCoinSide).
@@ -768,9 +824,11 @@ func (pc *PositionCache) matchPairs(spots []spotHolding, futures []futuresPos) H
 			Size:       remaining,
 			EntryPrice: fe.pos.position.EntryPrice,
 			MarkPrice:  fe.pos.position.MarkPrice,
-			PnL:        fe.pos.position.UnrealizedPL * ratio,
-			Leverage:   fe.pos.position.Leverage,
-			TradFi:     fe.tradFi,
+			// 청산 알림용 (liq_alert.go). PriceScaleFactor 는 두지 않는다 — 미매칭 알림 가격은 거래소 원시 단위.
+			LiquidationPrice: fe.pos.position.LiquidationPrice,
+			PnL:              fe.pos.position.UnrealizedPL * ratio,
+			Leverage:         fe.pos.position.Leverage,
+			TradFi:           fe.tradFi,
 		})
 	}
 

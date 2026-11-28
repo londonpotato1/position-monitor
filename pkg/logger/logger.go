@@ -3,6 +3,7 @@ package logger
 import (
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -215,12 +216,16 @@ func Init(level string, logFile string) error {
 	var writers []io.Writer
 	writers = append(writers, consoleWriter)
 
+	// 파일을 못 열어도 콘솔·UI 로거는 초기화하고 에러만 돌려준다
+	var fileErr error
 	if logFile != "" {
-		file, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-		if err != nil {
-			return err
+		var file *os.File
+		if fileErr = os.MkdirAll(filepath.Dir(logFile), 0700); fileErr == nil {
+			file, fileErr = os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 		}
-		writers = append(writers, file)
+		if fileErr == nil {
+			writers = append(writers, file)
+		}
 	}
 
 	multi := zerolog.MultiLevelWriter(writers...)
@@ -229,7 +234,7 @@ func Init(level string, logFile string) error {
 	// UI 핸들러 초기화
 	uiHandler = NewUILogHandler(1000)
 
-	return nil
+	return fileErr
 }
 
 // --- Package-level convenience functions ---

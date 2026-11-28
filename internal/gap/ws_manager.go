@@ -86,9 +86,6 @@ func (m *Manager) RegisterClient(client PublicWSClient) {
 		m.priceCache.Set(name, symbol, marketType, bid, ask)
 	})
 	client.SetOnOrderbook(func(symbol string, marketType MarketType, bids, asks [][2]float64, ts time.Time) {
-		if symbol == "BABY" {
-			m.logger.Info().Str("exchange", name).Str("symbol", symbol).Stringer("marketType", marketType).Int("bids", len(bids)).Int("asks", len(asks)).Msg("[BABY DEBUG] cache.Set")
-		}
 		m.orderbookCache.Set(name, symbol, marketType, bids, asks)
 	})
 }

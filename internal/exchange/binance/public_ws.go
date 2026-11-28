@@ -488,9 +488,6 @@ func (c *PublicWSClient) handleDepth(data []byte, streamName string, market stri
 	fn := c.onOrderbook
 	c.cbMu.RUnlock()
 	if fn != nil {
-		if coin == "BABY" {
-			logger.Infof("[BABY DEBUG][Binance WS %s] depth recv: bids=%d asks=%d top_bid=%.8f top_ask=%.8f", market, len(bids), len(asks), bids[0][0], asks[0][0])
-		}
 		fn(coin, mt, bids, asks, time.Now())
 	}
 }

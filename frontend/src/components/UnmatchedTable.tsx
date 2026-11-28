@@ -3,10 +3,12 @@
 // ============================================================
 
 import React, { useState, useEffect } from 'react'
-import type { HedgedPositionLeg } from '../types'
+import type { HedgedPositionLeg, CloseModalTarget } from '../types'
 import { usePositionStore } from '../stores/positionStore'
 import { getExchangeColor } from './ExchangeBadge'
+import { ALERT_ERROR_STYLE } from './HedgePairTable'
 import PnLDisplay from './PnLDisplay'
+import CloseModal from './CloseModal'
 import { formatQty } from './positionDisplay'
 import { GetExchangeStatuses } from '../../wailsjs/go/main/App'
 
@@ -39,12 +41,19 @@ export default function UnmatchedTable({ unmatched }: Props) {
     setUnmatchedTypeFilter,
     unmatchedExchangeFilter,
     setUnmatchedExchangeFilter,
+    closeUnmatched,
+    liqAlert,
+    liqAlertError,
+    setLiqAlert,
   } = usePositionStore()
 
   const [expanded, setExpanded] = useState(true)
+  const [modal, setModal] = useState<CloseModalTarget | null>(null)
+  const [closingKeys, setClosingKeys] = useState<Set<string>>(new Set())
   const [uSortKey, setUSortKey] = useState<USortKey>('size')
   const [uSortDir, setUSortDir] = useState<USortDir>('desc')
   const [connectedExchanges, setConnectedExchanges] = useState<string[]>([])
+  const [alertToggleError, setAlertToggleError] = useState<string | null>(null)
 
   // 연결된 거래소 목록 (포지션 없어도 필터 버튼에 표시되도록)
   useEffect(() => {
@@ -56,11 +65,11 @@ export default function UnmatchedTable({ unmatched }: Props) {
         const connected = statuses.filter(s => s.connected).map(s => s.name)
         setConnectedExchanges(connected)
       } catch {
-        // 실패 시 빈 배열 유지
+        // 실패 시 빈 배열 유지 (기존 동작과 동일하게 fallback)
       }
     }
     fetchExchanges()
-    const interval = setInterval(fetchExchanges, 30000)
+    const interval = setInterval(fetchExchanges, 30000) // 30초마다 재조회
     return () => { mounted = false; clearInterval(interval) }
   }, [])
 
@@ -75,22 +84,26 @@ export default function UnmatchedTable({ unmatched }: Props) {
 
   if (!unmatched || unmatched.length === 0) return null
 
+  // 정렬 (동일 값일 때 symbol로 안정 정렬)
   const sorted = [...unmatched].sort((a, b) => {
     const va = getUSortValue(a, uSortKey)
     const vb = getUSortValue(b, uSortKey)
     const cmp = typeof va === 'string' ? va.localeCompare(vb as string) : (va as number) - (vb as number)
     const result = uSortDir === 'asc' ? cmp : -cmp
     if (result !== 0) return result
+    // tiebreaker: exchange + symbol 고정
     const ta = `${a.exchange}_${a.symbol}`
     const tb = `${b.exchange}_${b.symbol}`
     return ta.localeCompare(tb)
   })
 
+  // 거래소 목록 (미매칭 리스트 ∪ 연결된 거래소) — 포지션 없어도 연결된 거래소는 버튼에 표시
   const exchanges = [...new Set([
     ...sorted.map(u => u.exchange),
     ...connectedExchanges,
   ])].sort()
 
+  // 필터 적용
   let filtered = sorted
   if (unmatchedTypeFilter !== 'all') {
     filtered = filtered.filter(u => u.marketType === unmatchedTypeFilter)
@@ -103,6 +116,44 @@ export default function UnmatchedTable({ unmatched }: Props) {
     filtered = filtered.filter(u => u.size >= SMALL_THRESHOLD)
   }
   const hiddenCount = beforeSmall - filtered.length
+
+  const handleGradualClick = (u: HedgedPositionLeg) => {
+    setModal({
+      type: 'gradual',
+      exchange: u.exchange,
+      marketType: u.marketType,
+      symbol: u.symbol,
+      side: u.side,
+      size: u.size,
+      coin: u.symbol.replace(/USDT$|BUSD$|USDC$/, ''),
+    })
+  }
+
+  const handleModalConfirm = async (size: number, _thresholdPct: number) => {
+    if (!modal?.exchange) return
+    const { exchange, marketType, symbol, side } = modal
+    const maxSize = modal.size ?? 0
+    const fullClose = maxSize > 0 && size >= maxSize * 0.9999999
+    const key = `${exchange}_${marketType}_${symbol}`
+    setModal(null)
+    setClosingKeys(prev => new Set(prev).add(key))
+    try {
+      await closeUnmatched(exchange!, marketType!, symbol!, side!, size, fullClose)
+    } finally {
+      setClosingKeys(prev => { const s = new Set(prev); s.delete(key); return s })
+    }
+  }
+
+  // 알림 키 = 선물 거래소 + 원시 선물 심볼 (헷지 표와 같은 키·같은 토글)
+  const watchByKey = new Map((liqAlert?.keys ?? []).map(k => [`${k.exchange} ${k.symbol}`, k.watch]))
+  const toggleAlert = async (exchange: string, symbol: string, enabled: boolean) => {
+    setAlertToggleError(null)
+    try {
+      await setLiqAlert(exchange, symbol, enabled)
+    } catch (err) {
+      setAlertToggleError(`알림 ${enabled ? 'ON' : 'OFF'} 실패 (${exchange} ${symbol}): ${err}`)
+    }
+  }
 
   const filterBtnStyle = (active: boolean) => ({
     backgroundColor: active ? '#1f3f6e' : '#21262d',
@@ -165,6 +216,17 @@ export default function UnmatchedTable({ unmatched }: Props) {
         </button>
       </div>
 
+      {/* 청산/변동 알림: 조회 실패, 토글 실패, 전달 불가 */}
+      {liqAlertError && (
+        <div className="px-3 py-1.5 text-xs" style={ALERT_ERROR_STYLE}>알림 상태 조회 실패: {liqAlertError}</div>
+      )}
+      {alertToggleError && (
+        <div className="px-3 py-1.5 text-xs" style={ALERT_ERROR_STYLE}>{alertToggleError}</div>
+      )}
+      {liqAlert && !liqAlert.deliverable && liqAlert.keys.length > 0 && (
+        <div className="px-3 py-1.5 text-xs font-semibold" style={ALERT_ERROR_STYLE}>알림 미전송: {liqAlert.reason}</div>
+      )}
+
       {/* 테이블 (접기 가능) */}
       {expanded && (
         <div className="overflow-x-auto rounded-b" style={{ border: '1px solid #30363d', borderTop: 'none' }}>
@@ -190,6 +252,8 @@ export default function UnmatchedTable({ unmatched }: Props) {
                     )}
                   </th>
                 ))}
+                <th className="px-3 py-2 text-left font-medium">알림</th>
+                <th className="px-3 py-2 text-right font-medium"></th>
               </tr>
             </thead>
             <tbody>
@@ -198,8 +262,12 @@ export default function UnmatchedTable({ unmatched }: Props) {
                 const sideLabel = u.side === 'holding' ? '보유' : u.side === 'long' ? 'LONG' : 'SHORT'
                 const sideColor = u.side === 'long' ? '#3fb950' : u.side === 'short' ? '#f85149' : '#adbac7'
                 const key = `${u.exchange}_${u.marketType}_${u.symbol}`
+                const isClosing = closingKeys.has(key)
                 const hasPnl = u.marketType === 'futures' && u.pnl != null
                 const rowBg = i % 2 === 0 ? '#0d1117' : '#0d1420'
+                const alertWatch = watchByKey.get(`${u.exchange} ${u.symbol}`) // undefined = OFF
+                const alertOn = alertWatch !== undefined
+                const alertSupported = !!liqAlert?.supportedExchanges.includes(u.exchange)
 
                 return (
                   <tr
@@ -241,12 +309,43 @@ export default function UnmatchedTable({ unmatched }: Props) {
                     <td className="px-3 py-2 text-right">
                       {hasPnl ? <PnLDisplay value={u.pnl} /> : <span style={{ color: '#484f58' }}>-</span>}
                     </td>
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      {u.marketType === 'futures' && (
+                        <>
+                          <button
+                            disabled={!alertSupported}
+                            onClick={() => toggleAlert(u.exchange, u.symbol, !alertOn)}
+                            className="px-2 py-0.5 rounded text-xs disabled:opacity-40"
+                            style={{
+                              backgroundColor: alertOn ? '#1f3f6e' : '#21262d',
+                              color: alertOn ? '#58a6ff' : '#768390',
+                              border: '1px solid #30363d',
+                            }}
+                          >
+                            {!liqAlert ? '-' : !alertSupported ? '알림 미지원' : alertOn ? '알림 ON' : '알림 OFF'}
+                          </button>
+                          {liqAlert?.deliverable && alertWatch && alertWatch !== 'ok' && alertWatch !== '확인 중' && (
+                            <span className="ml-1.5" style={{ color: '#d29922' }}>{alertWatch}</span>
+                          )}
+                        </>
+                      )}
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      <button
+                        disabled={isClosing}
+                        onClick={() => handleGradualClick(u)}
+                        className="px-2 py-0.5 rounded text-xs font-semibold disabled:opacity-40"
+                        style={{ backgroundColor: '#b91c1c', color: '#fff' }}
+                      >
+                        {isClosing ? '...' : '청산'}
+                      </button>
+                    </td>
                   </tr>
                 )
               })}
               {filtered.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="px-3 py-4 text-center" style={{ color: '#768390' }}>
+                  <td colSpan={8} className="px-3 py-4 text-center" style={{ color: '#768390' }}>
                     표시할 항목이 없습니다
                   </td>
                 </tr>
@@ -255,6 +354,12 @@ export default function UnmatchedTable({ unmatched }: Props) {
           </table>
         </div>
       )}
+
+      <CloseModal
+        target={modal}
+        onConfirm={handleModalConfirm}
+        onCancel={() => setModal(null)}
+      />
     </section>
   )
 }

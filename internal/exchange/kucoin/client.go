@@ -259,6 +259,50 @@ func (c *Client) GetSpotBalance(ctx context.Context, currency string) (*exchange
 	return &exchange.Balance{Currency: currency}, nil
 }
 
+func (c *Client) PlaceSpotOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	orderType := "limit"
+	if req.OrderType == exchange.OrderTypeMarket {
+		orderType = "market"
+	}
+
+	clientOid := fmt.Sprintf("pm_%d", time.Now().UnixNano())
+	orderReq := map[string]interface{}{
+		"clientOid": clientOid,
+		"symbol":    req.Symbol,
+		"side":      strings.ToLower(req.Side),
+		"type":      orderType,
+	}
+
+	if req.OrderType == exchange.OrderTypeMarket {
+		if strings.ToLower(req.Side) == "buy" {
+			orderReq["funds"] = strconv.FormatFloat(req.Amount*req.Price, 'f', -1, 64)
+		} else {
+			orderReq["size"] = strconv.FormatFloat(req.Amount, 'f', -1, 64)
+		}
+	} else {
+		orderReq["size"] = strconv.FormatFloat(req.Amount, 'f', -1, 64)
+		orderReq["price"] = strconv.FormatFloat(req.Price, 'f', -1, 64)
+	}
+
+	body, _ := json.Marshal(orderReq)
+	data, err := c.signedRequest(SpotBaseURL, "POST", "/api/v1/orders", nil, string(body))
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	var result struct {
+		OrderId string `json:"orderId"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	return &exchange.OrderResult{
+		Success: true, OrderID: result.OrderId, Symbol: req.Symbol,
+		Side: req.Side, Amount: req.Amount, Price: req.Price, Status: "open",
+	}, nil
+}
+
 // ========== 선물 API ==========
 
 func (c *Client) GetFuturesTicker(ctx context.Context, symbol string) (*exchange.Ticker, error) {
@@ -336,6 +380,44 @@ func (c *Client) GetFuturesBalance(ctx context.Context) (*exchange.Balance, erro
 	return &exchange.Balance{
 		Currency: result.Currency, Free: result.AvailableBalance,
 		Used: result.MarginBalance - result.AvailableBalance, Total: result.AccountEquity,
+	}, nil
+}
+
+func (c *Client) PlaceFuturesOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	clientOid := fmt.Sprintf("pm_%d", time.Now().UnixNano())
+	orderReq := map[string]interface{}{
+		"clientOid": clientOid, "symbol": req.Symbol,
+		"side": strings.ToLower(req.Side), "leverage": "1",
+		"size": int64(req.Amount),
+	}
+
+	if req.OrderType == exchange.OrderTypeMarket {
+		orderReq["type"] = "market"
+	} else {
+		orderReq["type"] = "limit"
+		orderReq["price"] = strconv.FormatFloat(req.Price, 'f', -1, 64)
+		orderReq["timeInForce"] = "GTC"
+	}
+	if req.ReduceOnly {
+		orderReq["reduceOnly"] = true
+	}
+
+	body, _ := json.Marshal(orderReq)
+	data, err := c.signedRequest(FuturesBaseURL, "POST", "/api/v1/orders", nil, string(body))
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	var result struct {
+		OrderId string `json:"orderId"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	return &exchange.OrderResult{
+		Success: true, OrderID: result.OrderId, Symbol: req.Symbol,
+		Side: req.Side, Amount: req.Amount, Price: req.Price, Status: "open",
 	}, nil
 }
 

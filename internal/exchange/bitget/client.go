@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"strconv"
@@ -81,8 +82,13 @@ func (c *Client) publicRequest(endpoint string) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
-// signedRequest 서명된 API 요청
+// signedRequest 서명된 API 요청 (ctx 무시 — 발주 POST 등 기존 경로)
 func (c *Client) signedRequest(method, endpoint string, body string) ([]byte, error) {
+	return c.signedRequestCtx(context.Background(), method, endpoint, body)
+}
+
+// signedRequestCtx ctx 가 done 이면 client timeout 을 기다리지 않고 반환 (주문 상태조회 전용)
+func (c *Client) signedRequestCtx(ctx context.Context, method, endpoint string, body string) ([]byte, error) {
 	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
 	signature := c.sign(timestamp, method, endpoint, body)
 
@@ -90,9 +96,9 @@ func (c *Client) signedRequest(method, endpoint string, body string) ([]byte, er
 	var err error
 
 	if method == "GET" {
-		req, err = http.NewRequest(method, BaseURL+endpoint, nil)
+		req, err = http.NewRequestWithContext(ctx, method, BaseURL+endpoint, nil)
 	} else {
-		req, err = http.NewRequest(method, BaseURL+endpoint, strings.NewReader(body))
+		req, err = http.NewRequestWithContext(ctx, method, BaseURL+endpoint, strings.NewReader(body))
 		if err == nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
@@ -130,6 +136,20 @@ type APIResponse struct {
 
 func (r *APIResponse) IsSuccess() bool {
 	return r.Code == "00000"
+}
+
+// limitForce limit 주문의 TimeInForce → Bitget force (G1: spot/mix 공통 gtc, ioc, fok).
+// 미지원 값은 발주 전 에러.
+func limitForce(tif string) (string, error) {
+	switch tif {
+	case "", exchange.TimeInForceGTC:
+		return "gtc", nil
+	case exchange.TimeInForceIOC:
+		return "ioc", nil
+	case exchange.TimeInForceFOK:
+		return "fok", nil
+	}
+	return "", fmt.Errorf("unsupported TimeInForce: %q", tif)
 }
 
 // ========== 현물 API ==========
@@ -283,6 +303,103 @@ func (c *Client) GetSpotBalance(ctx context.Context, currency string) (*exchange
 	return &exchange.Balance{Currency: currency}, nil
 }
 
+// PlaceSpotOrder 현물 주문
+func (c *Client) PlaceSpotOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	orderType := "limit"
+	if req.OrderType == exchange.OrderTypeMarket {
+		orderType = "market"
+	}
+
+	orderSize := req.Amount
+	if req.OrderType == exchange.OrderTypeMarket && strings.ToLower(req.Side) == "buy" {
+		ticker, err := c.GetSpotTicker(ctx, req.Symbol)
+		if err != nil {
+			return &exchange.OrderResult{Success: false, Message: "시장가 매수 가격 조회 실패: " + err.Error()}, err
+		}
+		orderSize = req.Amount * ticker.Price * 1.02
+		log.Printf("[Bitget] 시장가 매수 변환: 수량 %.6f -> USDT %.4f (가격 %.4f x 1.02)", req.Amount, orderSize, ticker.Price)
+	}
+
+	orderReq := map[string]interface{}{
+		"symbol":    req.Symbol,
+		"side":      strings.ToLower(req.Side),
+		"orderType": orderType,
+		"size":      strconv.FormatFloat(orderSize, 'f', -1, 64),
+		"force":     "gtc", // G1: 필수 필드지만 market 에는 무효 — limit 만 아래에서 매핑
+	}
+
+	if req.OrderType == exchange.OrderTypeLimit {
+		force, err := limitForce(req.TimeInForce)
+		if err != nil {
+			return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+		}
+		orderReq["price"] = strconv.FormatFloat(req.Price, 'f', -1, 64)
+		orderReq["force"] = force
+	}
+
+	body, _ := json.Marshal(orderReq)
+	data, err := c.signedRequest("POST", "/api/v2/spot/trade/place-order", string(body))
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	var resp APIResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	if !resp.IsSuccess() {
+		return &exchange.OrderResult{Success: false, Message: resp.Msg}, fmt.Errorf("%s", resp.Msg)
+	}
+
+	var result struct {
+		OrderID   string `json:"orderId"`
+		ClientOId string `json:"clientOid"`
+	}
+	if err := json.Unmarshal(resp.Data, &result); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	return &exchange.OrderResult{
+		Success: true,
+		OrderID: result.OrderID,
+		Symbol:  req.Symbol,
+		Side:    req.Side,
+		Amount:  req.Amount,
+		Price:   req.Price,
+	}, nil
+}
+
+// getSpotOrderFill GET /api/v2/spot/trade/orderInfo (ctx-aware). data 는 배열 — 비어 있으면 status "" (not found).
+// baseVolume = 체결 수량 (base coin), priceAvg = 체결 평균가.
+func (c *Client) getSpotOrderFill(ctx context.Context, orderID string) (status string, filled, avgPrice float64, err error) {
+	data, err := c.signedRequestCtx(ctx, "GET", "/api/v2/spot/trade/orderInfo?orderId="+orderID, "")
+	if err != nil {
+		return "", 0, 0, err
+	}
+	var resp APIResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return "", 0, 0, err
+	}
+	if !resp.IsSuccess() {
+		return "", 0, 0, fmt.Errorf("API 오류: %s", resp.Msg)
+	}
+	var orders []struct {
+		Status     string `json:"status"`
+		PriceAvg   string `json:"priceAvg"`
+		BaseVolume string `json:"baseVolume"`
+	}
+	if err := json.Unmarshal(resp.Data, &orders); err != nil || len(orders) == 0 {
+		return "", 0, 0, err
+	}
+	o := orders[0]
+	if filled, err = strconv.ParseFloat(o.BaseVolume, 64); err != nil {
+		return "", 0, 0, fmt.Errorf("baseVolume 파싱 실패: %q", o.BaseVolume)
+	}
+	avgPrice, _ = strconv.ParseFloat(o.PriceAvg, 64)
+	return o.Status, filled, avgPrice, nil
+}
+
 // ========== 선물 API ==========
 
 // GetFuturesTicker 선물 티커 조회
@@ -426,6 +543,104 @@ func (c *Client) GetFuturesBalance(ctx context.Context) (*exchange.Balance, erro
 		Used:     frozen,
 		Total:    total,
 	}, nil
+}
+
+// PlaceFuturesOrder 선물 주문 (one-way mode 가정).
+// V2 docs: tradeSide 는 hedge-mode 전용. one-way 에서는 reduceOnly: "YES" 로 청산 표기.
+func (c *Client) PlaceFuturesOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	orderType := "limit"
+	if req.OrderType == exchange.OrderTypeMarket {
+		orderType = "market"
+	}
+
+	side := strings.ToLower(req.Side)
+
+	orderReq := map[string]interface{}{
+		"symbol":      req.Symbol,
+		"productType": "USDT-FUTURES",
+		"marginMode":  "crossed",
+		"marginCoin":  "USDT",
+		"side":        side,
+		"orderType":   orderType,
+		"size":        strconv.FormatFloat(req.Amount, 'f', -1, 64),
+	}
+	if req.ReduceOnly {
+		orderReq["reduceOnly"] = "YES"
+	}
+	if req.ClientOrderID != "" {
+		orderReq["clientOid"] = req.ClientOrderID
+	}
+
+	if req.OrderType == exchange.OrderTypeLimit {
+		force, err := limitForce(req.TimeInForce)
+		if err != nil {
+			return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+		}
+		orderReq["price"] = strconv.FormatFloat(req.Price, 'f', -1, 64)
+		orderReq["force"] = force
+	}
+
+	body, _ := json.Marshal(orderReq)
+	data, err := c.signedRequest("POST", "/api/v2/mix/order/place-order", string(body))
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	var resp APIResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	if !resp.IsSuccess() {
+		return &exchange.OrderResult{Success: false, Message: resp.Msg}, fmt.Errorf("%s", resp.Msg)
+	}
+
+	var result struct {
+		OrderID   string `json:"orderId"`
+		ClientOId string `json:"clientOid"`
+	}
+	if err := json.Unmarshal(resp.Data, &result); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	return &exchange.OrderResult{
+		Success: true,
+		OrderID: result.OrderID,
+		Symbol:  req.Symbol,
+		Side:    req.Side,
+		Amount:  req.Amount,
+		Price:   req.Price,
+	}, nil
+}
+
+// getFuturesOrderFill GET /api/v2/mix/order/detail (ctx-aware). data 는 객체 — 비어 있으면 state "" (not found).
+// baseVolume = 체결 수량 (coin), priceAvg = 평균가.
+func (c *Client) getFuturesOrderFill(ctx context.Context, symbol, orderID string) (state string, filled, avgPrice float64, err error) {
+	endpoint := "/api/v2/mix/order/detail?symbol=" + symbol + "&productType=USDT-FUTURES&orderId=" + orderID
+	data, err := c.signedRequestCtx(ctx, "GET", endpoint, "")
+	if err != nil {
+		return "", 0, 0, err
+	}
+	var resp APIResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return "", 0, 0, err
+	}
+	if !resp.IsSuccess() {
+		return "", 0, 0, fmt.Errorf("API 오류: %s", resp.Msg)
+	}
+	var o struct {
+		State      string `json:"state"`
+		PriceAvg   string `json:"priceAvg"`
+		BaseVolume string `json:"baseVolume"`
+	}
+	if err := json.Unmarshal(resp.Data, &o); err != nil || o.State == "" {
+		return "", 0, 0, err
+	}
+	if filled, err = strconv.ParseFloat(o.BaseVolume, 64); err != nil {
+		return "", 0, 0, fmt.Errorf("baseVolume 파싱 실패: %q", o.BaseVolume)
+	}
+	avgPrice, _ = strconv.ParseFloat(o.PriceAvg, 64)
+	return o.State, filled, avgPrice, nil
 }
 
 // GetPosition 선물 포지션 조회

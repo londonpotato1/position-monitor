@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -15,10 +17,19 @@ import (
 	"github.com/londonpotato1/position-monitor/pkg/logger"
 )
 
+// 발주 직후 체결 조회 (GET /v5/order/realtime) poll 간격 / 상한 — 테스트에서 단축
+var (
+	orderPollInterval = 250 * time.Millisecond
+	orderPollBound    = 2 * time.Second
+)
+
 // Adapter 바이빗 어댑터 (OverseasExchange 인터페이스 구현)
 type Adapter struct {
 	client    *Client
 	connected atomic.Bool
+
+	// qtyStep 캐시: key="ICPUSDT:spot" -> stepSize (e.g. 0.01)
+	qtyStepCache sync.Map
 
 	// TradFi 선물 심볼 캐시 — GetAllPositions 가 Position.TradFi 설정 (주식 선물을 같은 티커 코인과 짝짓지 않게)
 	tradFi exchange.TradFiSet
@@ -38,12 +49,7 @@ func (a *Adapter) Connect(ctx context.Context) error {
 		return fmt.Errorf("Bybit connection failed: %w", err)
 	}
 	a.connected.Store(true)
-
-	// 계정 전체 원웨이 모드 설정 시도
-	if err := a.client.SwitchPositionMode(0, ""); err != nil {
-		logger.Warnf("[Bybit Adapter] position mode switch to one-way failed: %v", err)
-	}
-
+	logger.Warnf("[Bybit Adapter] connected. Ensure account is in one-way mode via Bybit UI (Futures > Settings > Position Mode)")
 	return nil
 }
 
@@ -378,6 +384,219 @@ func (a *Adapter) GetAllBalances(ctx context.Context) (map[string]*exchange.Bala
 	return result, nil
 }
 
+// ========== 현물 주문 ==========
+
+// PlaceSpotOrder 현물 주문 (REST, qtyStep 보정)
+func (a *Adapter) PlaceSpotOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	symbol := req.Symbol + "USDT"
+
+	side := "Buy"
+	if req.Side == "sell" {
+		side = "Sell"
+	}
+
+	orderType := "Limit"
+	if req.OrderType == exchange.OrderTypeMarket {
+		orderType = "Market"
+	}
+
+	bybitReq := &OrderRequest{
+		Category:  "spot",
+		Symbol:    symbol,
+		Side:      side,
+		OrderType: orderType,
+		Qty:       a.formatQty(symbol, "spot", req.Amount),
+	}
+
+	if orderType == "Market" {
+		bybitReq.MarketUnit = "baseCoin"
+	}
+
+	if orderType == "Limit" {
+		bybitReq.Price = strconv.FormatFloat(req.Price, 'f', 8, 64)
+	}
+
+	switch req.TimeInForce {
+	case "", exchange.TimeInForceGTC:
+		// default: client.go PlaceOrder 에서 "" → "GTC" 처리
+	case exchange.TimeInForceIOC:
+		bybitReq.TimeInForce = "IOC"
+	case exchange.TimeInForceFOK:
+		bybitReq.TimeInForce = "FOK"
+	default:
+		return nil, fmt.Errorf("unsupported TimeInForce: %q", req.TimeInForce)
+	}
+
+	result, err := a.client.PlaceOrder(bybitReq)
+	if err != nil {
+		return &exchange.OrderResult{
+			Success: false,
+			Message: err.Error(),
+		}, err
+	}
+
+	res := &exchange.OrderResult{
+		OrderID: result.OrderID,
+		Symbol:  req.Symbol,
+		Side:    req.Side,
+		Amount:  req.Amount,
+		Price:   req.Price,
+	}
+	o, err := a.awaitFill(ctx, "spot", symbol, result.OrderID)
+	if err != nil {
+		res.Message = err.Error()
+		return res, err
+	}
+	res.Success = true
+	res.Filled = o.CumExecQty
+	res.AvgPrice = o.AvgPrice
+	res.Status = o.Status
+	return res, nil
+}
+
+// ========== 선물 주문 ==========
+
+// PlaceFuturesOrder 선물 주문 (REST, qtyStep 보정)
+// 1000x 토큰: 현물 기준 수량을 선물 기준으로 변환
+func (a *Adapter) PlaceFuturesOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	symbol := ResolveFuturesBase(req.Symbol) + "USDT"
+
+	// 1000x 보정
+	orderAmount := req.Amount
+	factor := exchange.GetScaleFactor("bybit", req.Symbol)
+	if factor > 1 {
+		orderAmount /= factor
+		logger.Infof("[1000x] bybit PlaceFuturesOrder %s: qty=%.8f (raw=%.8f, factor=%.0f)", req.Symbol, orderAmount, req.Amount, factor)
+	}
+
+	side := "Buy"
+	if req.Side == "sell" {
+		side = "Sell"
+	}
+
+	orderType := "Limit"
+	if req.OrderType == exchange.OrderTypeMarket {
+		orderType = "Market"
+	}
+
+	qtyStr := a.formatQty(symbol, "linear", orderAmount)
+	if parsed, _ := strconv.ParseFloat(qtyStr, 64); parsed <= 0 && req.ReduceOnly && orderAmount > 0 {
+		// reduce-only: 잔여가 LOT_SIZE 미만 → stepSize 올림 (거래소가 포지션만큼만 체결)
+		cacheKey := symbol + ":linear"
+		if v, ok := a.qtyStepCache.Load(cacheKey); ok {
+			if step := v.(float64); step > 0 {
+				decimals := stepToDecimals(step)
+				qtyStr = strconv.FormatFloat(step, 'f', decimals, 64)
+			}
+		}
+		if parsed2, _ := strconv.ParseFloat(qtyStr, 64); parsed2 <= 0 {
+			if step := a.fetchQtyStep(symbol, "linear"); step > 0 {
+				a.qtyStepCache.Store(cacheKey, step)
+				decimals := stepToDecimals(step)
+				qtyStr = strconv.FormatFloat(step, 'f', decimals, 64)
+			}
+		}
+	}
+
+	bybitReq := &OrderRequest{
+		Category:    "linear",
+		Symbol:      symbol,
+		Side:        side,
+		OrderType:   orderType,
+		Qty:         qtyStr,
+		ReduceOnly:  req.ReduceOnly,
+		PositionIdx: 0,
+	}
+
+	if orderType == "Limit" {
+		bybitReq.Price = strconv.FormatFloat(req.Price, 'f', 8, 64)
+	}
+
+	switch req.TimeInForce {
+	case "", exchange.TimeInForceGTC:
+		// default: client.go PlaceOrder 에서 "" → "GTC" 처리
+	case exchange.TimeInForceIOC:
+		bybitReq.TimeInForce = "IOC"
+	case exchange.TimeInForceFOK:
+		bybitReq.TimeInForce = "FOK"
+	default:
+		return nil, fmt.Errorf("unsupported TimeInForce: %q", req.TimeInForce)
+	}
+
+	result, err := a.client.PlaceOrder(bybitReq)
+	if err != nil && strings.Contains(err.Error(), "position idx not match position mode") {
+		return nil, fmt.Errorf("Bybit account in HEDGE mode — please switch to one-way in Bybit UI (Futures > Settings > Position Mode): %w", err)
+	}
+	if err != nil {
+		return &exchange.OrderResult{
+			Success: false,
+			Message: err.Error(),
+		}, err
+	}
+
+	res := &exchange.OrderResult{
+		OrderID: result.OrderID,
+		Symbol:  req.Symbol,
+		Side:    req.Side,
+		Amount:  req.Amount,
+		Price:   req.Price,
+	}
+	o, err := a.awaitFill(ctx, "linear", symbol, result.OrderID)
+	if err != nil {
+		res.Message = err.Error()
+		return res, err
+	}
+	// 1000x 보정 역변환: 선물 기준 체결 수량/가격 → 요청 (현물) 단위 (factor=1 이면 그대로)
+	res.Success = true
+	res.Filled = o.CumExecQty * factor
+	res.AvgPrice = o.AvgPrice / factor
+	res.Status = o.Status
+	return res, nil
+}
+
+// awaitFill 발주 직후 GET /v5/order/realtime bounded poll (최대 orderPollBound, ctx deadline 이 더 짧으면 그쪽).
+// 종료 상태 (Filled, Cancelled, PartiallyFilledCanceled, Rejected) 만 확정 — Cancelled 도 cumExecQty 가 체결량.
+// 그 외 (New, PartiallyFilled, Untriggered, Triggered, Deactivated, not found, 조회 에러, ctx done) 는
+// exchange.ErrOrderOutcomeUnknown wrap (orderId 포함). order history fallback 없음.
+func (a *Adapter) awaitFill(ctx context.Context, category, symbol, orderID string) (*realtimeOrder, error) {
+	pctx, cancel := context.WithTimeout(ctx, orderPollBound)
+	defer cancel()
+
+	last := "no response"
+	for {
+		o, err := a.client.getRealtimeOrder(pctx, category, symbol, orderID)
+		if err == nil && o != nil {
+			switch o.Status {
+			case "Filled", "Cancelled", "PartiallyFilledCanceled", "Rejected":
+				return o, nil
+			}
+		}
+		if pctx.Err() != nil {
+			break
+		}
+		switch {
+		case err != nil:
+			last = "query error: " + err.Error()
+		case o == nil:
+			last = "order not found"
+		default:
+			last = fmt.Sprintf("status %s, cumExecQty %g", o.Status, o.CumExecQty)
+		}
+
+		t := time.NewTimer(orderPollInterval)
+		select {
+		case <-pctx.Done():
+			t.Stop()
+		case <-t.C:
+		}
+		if pctx.Err() != nil {
+			break
+		}
+	}
+	return nil, fmt.Errorf("bybit %s order %s (%s) outcome not confirmed (last: %s; %v): %w",
+		category, orderID, symbol, last, pctx.Err(), exchange.ErrOrderOutcomeUnknown)
+}
+
 // ========== 포지션 ==========
 
 // GetPosition 포지션 조회
@@ -531,13 +750,172 @@ func (a *Adapter) loadTradFi() (map[string]bool, error) {
 	return set, nil
 }
 
+// ClosePosition 포지션 청산
+// 1000x 토큰: GetPosition에서 /factor된 수량을 다시 *factor하여 선물 수량으로 복원
+func (a *Adapter) ClosePosition(symbol string, side exchange.PositionSide) error {
+	ctx := context.Background()
+
+	pos, err := a.GetPosition(ctx, symbol)
+	if err != nil {
+		return err
+	}
+
+	if pos == nil || pos.Size == 0 {
+		return nil
+	}
+
+	orderSide := "Sell"
+	if pos.Side == "short" {
+		orderSide = "Buy"
+	}
+
+	// 1000x 보정: GetPosition에서 /factor된 수량을 선물 수량으로 복원
+	closeSize := pos.Size
+	factor := exchange.GetScaleFactor("bybit", symbol)
+	if factor > 1 {
+		closeSize *= factor
+		logger.Infof("[1000x] bybit ClosePosition %s: qty=%.8f (factor=%.0f)", symbol, closeSize, factor)
+	}
+
+	futSymbol := ResolveFuturesBase(symbol) + "USDT"
+	qtyStr := a.formatQty(futSymbol, "linear", closeSize)
+	if parsed, _ := strconv.ParseFloat(qtyStr, 64); parsed <= 0 && closeSize > 0 {
+		// reduce-only 청산: 잔여가 LOT_SIZE 미만 → stepSize 올림
+		cacheKey := futSymbol + ":linear"
+		if v, ok := a.qtyStepCache.Load(cacheKey); ok {
+			if step := v.(float64); step > 0 {
+				decimals := stepToDecimals(step)
+				qtyStr = strconv.FormatFloat(step, 'f', decimals, 64)
+			}
+		}
+		if parsed2, _ := strconv.ParseFloat(qtyStr, 64); parsed2 <= 0 {
+			if step := a.fetchQtyStep(futSymbol, "linear"); step > 0 {
+				a.qtyStepCache.Store(cacheKey, step)
+				decimals := stepToDecimals(step)
+				qtyStr = strconv.FormatFloat(step, 'f', decimals, 64)
+			}
+		}
+	}
+
+	bybitReq := &OrderRequest{
+		Category:    "linear",
+		Symbol:      futSymbol,
+		Side:        orderSide,
+		OrderType:   "Market",
+		Qty:         qtyStr,
+		ReduceOnly:  true,
+		PositionIdx: 0,
+	}
+
+	_, err = a.client.PlaceOrder(bybitReq)
+	if err != nil && strings.Contains(err.Error(), "position idx not match position mode") {
+		return fmt.Errorf("Bybit account in HEDGE mode — please switch to one-way in Bybit UI (Futures > Settings > Position Mode): %w", err)
+	}
+	return err
+}
+
+// ========== LOT_SIZE (qtyStep) 자동 보정 ==========
+
+// truncateQty 수량을 거래소 qtyStep에 맞게 truncate
+func (a *Adapter) truncateQty(symbol, category string, qty float64) float64 {
+	cacheKey := symbol + ":" + category
+	if v, ok := a.qtyStepCache.Load(cacheKey); ok {
+		step := v.(float64)
+		if step > 0 {
+			return math.Floor(qty/step) * step
+		}
+	}
+
+	step := a.fetchQtyStep(symbol, category)
+	if step > 0 {
+		a.qtyStepCache.Store(cacheKey, step)
+		return math.Floor(qty/step) * step
+	}
+
+	return qty
+}
+
+// formatQty 수량을 거래소 qtyStep에 맞게 truncate + 소수점 자릿수까지 정확하게 포맷
+func (a *Adapter) formatQty(symbol, category string, qty float64) string {
+	cacheKey := symbol + ":" + category
+	var step float64
+	if v, ok := a.qtyStepCache.Load(cacheKey); ok {
+		step = v.(float64)
+	} else {
+		step = a.fetchQtyStep(symbol, category)
+		if step > 0 {
+			a.qtyStepCache.Store(cacheKey, step)
+		}
+	}
+	if step <= 0 {
+		return strconv.FormatFloat(qty, 'f', -1, 64)
+	}
+	truncated := math.Floor(qty/step) * step
+	decimals := stepToDecimals(step)
+	return strconv.FormatFloat(truncated, 'f', decimals, 64)
+}
+
+// stepToDecimals qtyStep에서 소수점 자릿수 계산
+func stepToDecimals(step float64) int {
+	s := strconv.FormatFloat(step, 'f', -1, 64)
+	if i := strings.Index(s, "."); i >= 0 {
+		return len(s) - i - 1
+	}
+	return 0
+}
+
+// fetchQtyStep Bybit V5 instruments-info에서 qtyStep 조회
+func (a *Adapter) fetchQtyStep(symbol, category string) float64 {
+	data, err := a.client.publicRequest("GET", "/v5/market/instruments-info", map[string]string{
+		"category": category,
+		"symbol":   symbol,
+	})
+	if err != nil {
+		return 0
+	}
+
+	var resp struct {
+		RetCode int             `json:"retCode"`
+		Result  json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil || resp.RetCode != 0 {
+		return 0
+	}
+
+	var result struct {
+		List []struct {
+			LotSizeFilter struct {
+				QtyStep       string `json:"qtyStep"`
+				BasePrecision string `json:"basePrecision"`
+			} `json:"lotSizeFilter"`
+		} `json:"list"`
+	}
+	if err := json.Unmarshal(resp.Result, &result); err != nil || len(result.List) == 0 {
+		return 0
+	}
+
+	raw := result.List[0].LotSizeFilter.QtyStep
+	if raw == "" {
+		raw = result.List[0].LotSizeFilter.BasePrecision
+	}
+	step, _ := strconv.ParseFloat(raw, 64)
+	return step
+}
+
+// GetFundingRate 선물 심볼의 현재 펀딩비 조회 (FundingRateProvider 구현)
+// symbol: 코인명 (예: "BTC"), 내부적으로 BTCUSDT로 변환
+func (a *Adapter) GetFundingRate(ctx context.Context, symbol string) (float64, error) {
+	futSymbol := ResolveFuturesBase(symbol) + "USDT"
+	return a.client.GetFundingRate(ctx, futSymbol)
+}
+
 // IsUnifiedAccount Bybit UTA(Unified Trading Account)는 현물+선물 통합
 func (a *Adapter) IsUnifiedAccount() bool { return true }
 
 // StartPrivateWS Bybit V5 private WS 시작 (비블로킹)
-// wallet + position 이벤트 수신 시 onUpdate() 호출
-func (a *Adapter) StartPrivateWS(ctx context.Context, onUpdate func()) {
-	stream := NewPrivateWS(a.client, onUpdate)
+// wallet + position 이벤트 수신 시 onUpdate(), ADL·강제청산 체결(execution) 수신 시 onForced() 호출
+func (a *Adapter) StartPrivateWS(ctx context.Context, onUpdate func(), onForced func(symbol, side, kind string, at time.Time)) {
+	stream := NewPrivateWS(a.client, onUpdate, onForced)
 	stream.Start(ctx)
 }
 

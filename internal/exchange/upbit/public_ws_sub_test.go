@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/londonpotato1/position-monitor/internal/gap"
 	"github.com/rs/zerolog"
+	"github.com/londonpotato1/position-monitor/internal/gap"
 )
 
 // Upbit 은 websocket-message 를 초당 5회로 제한한다 — 초과하면 TOO_MANY_REQUEST 후 close 1000.

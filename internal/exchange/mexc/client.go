@@ -278,6 +278,44 @@ func (c *Client) GetSpotBalance(ctx context.Context, currency string) (*exchange
 	return &exchange.Balance{Currency: currency}, nil
 }
 
+func (c *Client) PlaceSpotOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	params := url.Values{}
+	params.Set("symbol", req.Symbol)
+	params.Set("side", strings.ToUpper(req.Side))
+	params.Set("quantity", strconv.FormatFloat(req.Amount, 'f', -1, 64))
+	if req.OrderType == exchange.OrderTypeMarket {
+		params.Set("type", "MARKET")
+	} else {
+		params.Set("type", "LIMIT")
+		params.Set("price", strconv.FormatFloat(req.Price, 'f', -1, 64))
+	}
+
+	data, err := c.signedRequest(SpotBaseURL, "POST", "/api/v3/order", params)
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+	var result struct {
+		OrderId     string `json:"orderId"`
+		Symbol      string `json:"symbol"`
+		Side        string `json:"side"`
+		OrigQty     string `json:"origQty"`
+		ExecutedQty string `json:"executedQty"`
+		Price       string `json:"price"`
+		Status      string `json:"status"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+	amount, _ := strconv.ParseFloat(result.OrigQty, 64)
+	filled, _ := strconv.ParseFloat(result.ExecutedQty, 64)
+	price, _ := strconv.ParseFloat(result.Price, 64)
+	return &exchange.OrderResult{
+		Success: true, OrderID: result.OrderId, Symbol: result.Symbol,
+		Side: strings.ToLower(result.Side), Amount: amount, Price: price,
+		Filled: filled, Status: result.Status,
+	}, nil
+}
+
 // ========== 선물 ==========
 
 func (c *Client) GetFuturesTicker(ctx context.Context, symbol string) (*exchange.Ticker, error) {
@@ -363,6 +401,49 @@ func (c *Client) GetFuturesBalance(ctx context.Context) (*exchange.Balance, erro
 		}
 	}
 	return &exchange.Balance{Currency: "USDT"}, nil
+}
+
+func (c *Client) PlaceFuturesOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	openType := 2 // cross
+	var side int
+	if strings.ToLower(req.Side) == "buy" {
+		if !req.ReduceOnly {
+			side = 1
+		} else {
+			side = 2
+		}
+	} else {
+		if !req.ReduceOnly {
+			side = 3
+		} else {
+			side = 4
+		}
+	}
+
+	orderReq := map[string]interface{}{
+		"symbol": req.Symbol, "side": side, "openType": openType, "vol": req.Amount,
+	}
+	if req.OrderType == exchange.OrderTypeMarket {
+		orderReq["type"] = 5
+	} else {
+		orderReq["type"] = 1
+		orderReq["price"] = req.Price
+	}
+
+	body, _ := json.Marshal(orderReq)
+	data, err := c.signedFuturesRequest("POST", "/api/v1/private/order/submit", nil, string(body))
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	var orderId string
+	if err := json.Unmarshal(data, &orderId); err != nil {
+		orderId = string(data)
+	}
+	return &exchange.OrderResult{
+		Success: true, OrderID: strings.Trim(orderId, "\""), Symbol: req.Symbol,
+		Side: req.Side, Amount: req.Amount, Price: req.Price, Status: "open",
+	}, nil
 }
 
 func (c *Client) GetPosition(ctx context.Context, symbol string) (*exchange.Position, error) {

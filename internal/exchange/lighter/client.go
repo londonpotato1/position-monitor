@@ -279,6 +279,30 @@ func (c *Client) GetFuturesBalance(ctx context.Context) (*exchange.Balance, erro
 	return &exchange.Balance{Currency: "USDC"}, nil
 }
 
+// PlaceFuturesOrder 선물 주문
+func (c *Client) PlaceFuturesOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	coin := formatCoin(req.Symbol)
+
+	info, ok := c.marketCache[coin]
+	if !ok {
+		return &exchange.OrderResult{Success: false, Message: "선물 마켓을 찾을 수 없음"}, fmt.Errorf("선물 마켓을 찾을 수 없음: %s", coin)
+	}
+
+	return c.placeOrder(ctx, req, info)
+}
+
+// CancelFuturesOrder 선물 주문 취소
+func (c *Client) CancelFuturesOrder(ctx context.Context, orderID, symbol string) error {
+	coin := formatCoin(symbol)
+
+	info, ok := c.marketCache[coin]
+	if !ok {
+		return fmt.Errorf("선물 마켓을 찾을 수 없음: %s", coin)
+	}
+
+	return c.cancelOrder(info.MarketID, orderID)
+}
+
 // GetPosition 선물 포지션 조회
 func (c *Client) GetPosition(ctx context.Context, symbol string) (*exchange.Position, error) {
 	coin := formatCoin(symbol)
@@ -434,6 +458,11 @@ func (c *Client) GetAllPositions(ctx context.Context) ([]*exchange.Position, err
 	return positions, nil
 }
 
+// SetLeverage 레버리지 설정 (Lighter는 자동 관리)
+func (c *Client) SetLeverage(ctx context.Context, symbol string, leverage int) error {
+	return nil
+}
+
 // GetAllBalances 전체 잔고 조회 (public wrapper)
 func (c *Client) GetAllBalances(ctx context.Context) (map[string]*exchange.Balance, error) {
 	return c.getAllBalances()
@@ -549,6 +578,92 @@ func (c *Client) getAllBalances() (map[string]*exchange.Balance, error) {
 	return balances, nil
 }
 
+// placeOrder 주문 실행
+func (c *Client) placeOrder(ctx context.Context, req *exchange.OrderRequest, info MarketInfo) (*exchange.OrderResult, error) {
+	isBuy := strings.ToLower(req.Side) == "buy"
+	isAsk := !isBuy
+
+	sizeMultiplier := pow10(info.SizeDecimals)
+	baseAmount := int64(req.Amount * float64(sizeMultiplier))
+
+	priceMultiplier := pow10(info.PriceDecimals)
+
+	var orderPayload map[string]interface{}
+
+	if req.OrderType == exchange.OrderTypeMarket {
+		ticker, err := c.GetFuturesTicker(ctx, req.Symbol)
+		if err != nil {
+			return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+		}
+
+		slippage := 0.01
+		var avgPrice int64
+		if isAsk {
+			avgPrice = int64(ticker.Price * (1 - slippage) * float64(priceMultiplier))
+		} else {
+			avgPrice = int64(ticker.Price * (1 + slippage) * float64(priceMultiplier))
+		}
+
+		orderPayload = map[string]interface{}{
+			"market_index":        info.MarketID,
+			"client_order_index":  0,
+			"base_amount":         baseAmount,
+			"avg_execution_price": avgPrice,
+			"is_ask":              isAsk,
+		}
+	} else {
+		priceInt := int64(req.Price * float64(priceMultiplier))
+
+		orderPayload = map[string]interface{}{
+			"market_index":       info.MarketID,
+			"client_order_index": 0,
+			"base_amount":        baseAmount,
+			"price":              priceInt,
+			"is_ask":             isAsk,
+			"order_type":         "limit",
+			"time_in_force":      "gtc",
+		}
+
+		if req.ReduceOnly {
+			orderPayload["reduce_only"] = 1
+		}
+	}
+
+	resp, err := c.signedRequest("POST", "/api/v1/order", orderPayload)
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	var orderID string
+	if err := json.Unmarshal(resp, &orderID); err != nil {
+		orderID = string(resp)
+	}
+
+	return &exchange.OrderResult{
+		Success: true,
+		OrderID: strings.Trim(orderID, "\""),
+		Symbol:  formatCoin(req.Symbol),
+		Side:    req.Side,
+		Amount:  req.Amount,
+		Price:   req.Price,
+		Filled:  0,
+		Status:  "submitted",
+	}, nil
+}
+
+// cancelOrder 주문 취소
+func (c *Client) cancelOrder(marketID int, orderID string) error {
+	orderIndex, _ := strconv.Atoi(orderID)
+
+	payload := map[string]interface{}{
+		"market_index": marketID,
+		"order_index":  orderIndex,
+	}
+
+	_, err := c.signedRequest("POST", "/api/v1/cancel_order", payload)
+	return err
+}
+
 // ========== 유틸리티 함수 ==========
 
 // formatCoin 심볼을 Lighter 코인 형식으로 변환 (BTCUSDT -> BTC)
@@ -561,3 +676,21 @@ func formatCoin(symbol string) string {
 	return symbol
 }
 
+// pow10 10의 n승
+func pow10(n int) int64 {
+	result := int64(1)
+	for i := 0; i < n; i++ {
+		result *= 10
+	}
+	return result
+}
+
+// FormatSpotSymbol 현물 심볼 포맷 (BTC -> BTC/USDC)
+func FormatSpotSymbol(base string) string {
+	return strings.ToUpper(base) + "/USDC"
+}
+
+// FormatFuturesSymbol 선물 심볼 포맷 (BTC -> BTC-PERP)
+func FormatFuturesSymbol(base string) string {
+	return strings.ToUpper(base) + "-PERP"
+}

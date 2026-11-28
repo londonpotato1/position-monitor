@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { usePositionStore } from '../stores/positionStore'
 import UnmatchedTable from '../components/UnmatchedTable'
+import LogMonitor from '../components/LogMonitor'
 import { FailedExchangesBanner } from '../components/PnLDisplay'
 
 const REFRESH_INTERVAL_MS = 5000
@@ -62,6 +63,8 @@ export default function Unmatched() {
       )}
 
       {unmatched.length > 0 && <UnmatchedTable unmatched={unmatched} />}
+      <div style={{ height: 180 }} />
+      <LogMonitor />
     </div>
   )
 }

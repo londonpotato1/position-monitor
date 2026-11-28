@@ -1,9 +1,12 @@
 import { HashRouter, Routes, Route, Navigate } from 'react-router-dom'
-import { Component, type ReactNode } from 'react'
+import { Component, type ReactNode, useEffect } from 'react'
+import { usePositionStore } from './stores/positionStore'
 import Layout from './components/Layout'
 import Hedged from './pages/Hedged'
 import Unmatched from './pages/Unmatched'
 import Dashboard from './pages/Dashboard'
+import History from './pages/History'
+import Rules from './pages/Rules'
 import Settings from './pages/Settings'
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { error: string | null }> {
@@ -29,6 +32,10 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { error: string |
 }
 
 function App() {
+  useEffect(() => {
+    usePositionStore.getState().initTaskEvents()
+  }, [])
+
   return (
     <HashRouter>
       <Layout>
@@ -37,7 +44,10 @@ function App() {
             <Route path="/" element={<Navigate to="/hedged" replace />} />
             <Route path="/hedged" element={<Hedged />} />
             <Route path="/unmatched" element={<Unmatched />} />
+            <Route path="/positions" element={<Navigate to="/hedged" replace />} />
             <Route path="/dashboard" element={<Dashboard />} />
+            <Route path="/history" element={<History />} />
+            <Route path="/rules" element={<Rules />} />
             <Route path="/settings" element={<Settings />} />
           </Routes>
         </ErrorBoundary>

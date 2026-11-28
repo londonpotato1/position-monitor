@@ -1,4 +1,5 @@
-// Package services - LiqAlertService: 사용자가 ON 한 sf 헷지 선물 숏의 청산가 근접 / 진입가 대비 상승 텔레그램 알림.
+// Package services - LiqAlertService: 사용자가 ON 한 선물 포지션 (sf 헷지 선물 숏, 미매칭 선물 숏/롱) 의
+// 청산가 근접 / 진입가 대비 불리한 변동 (숏 상승, 롱 하락) 텔레그램 알림.
 //
 // 5초마다 PositionCache.Snapshot 만 읽는다 (Refresh/REST 호출 없음, WS 가격 미사용).
 // 평가 1회의 항목은 한 메시지로 묶는다 (Telegram 4096자 초과 시 항목 경계에서 분할).
@@ -15,12 +16,14 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	localdb "github.com/londonpotato1/position-monitor/internal/db"
@@ -29,7 +32,7 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// 청산 거리 단계 (distance ≤ pct, 얕은→깊은 순) 와 체류 중 반복 주기 (0 = 반복 없음).
+// 청산 거리 단계 (distance ≤ pct, 얕은→깊은 순) 와 체류 중 반복 주기 (0 = 반복 없음) — PD-1.
 var liqTiers = []struct {
 	pct    float64
 	repeat time.Duration
@@ -38,21 +41,22 @@ var liqTiers = []struct {
 	{40, 4 * time.Hour}, {30, time.Hour}, {15, 15 * time.Minute}, {5, 2 * time.Minute},
 }
 
-var riseLevels = []float64{20, 30, 40}
+var riseLevels = []float64{20, 30, 40} // PD-3
 
-// 토글 가능한 선물 거래소. KuCoin/MEXC/HTX/Lighter 는 mark 신뢰 불가로 미지원.
+// 토글 가능한 선물 거래소 (PD-5). KuCoin/MEXC/HTX/Lighter 는 mark 신뢰 불가로 미지원.
 var liqAlertExchanges = []string{"binance", "bybit", "okx", "gate", "bitget", "hyperliquid"}
 
 const (
-	liqTierExitPct    = 2.0 // 단계 t 이탈은 distance > t + 2%p
-	riseRearmPct      = 5.0 // 레벨 재무장은 rise < level − 5%p
+	liqTierExitPct    = 2.0 // PD-2: 단계 t 이탈은 distance > t + 2%p
+	riseRearmPct      = 5.0 // PD-3: 레벨 재무장은 rise < level − 5%p
 	liqStaleAfter     = 30 * time.Second
 	liqDownAlertAfter = 60 * time.Second
 	liqUrgentTierPct  = 15.0 // 이 이하 청산 단계 (15%/5%, 도달/초과) + 상승 알림 = 긴급
 	liqUrgentCopies   = 10   // 긴급 메시지 반복 전송 횟수 (간격 burstGap)
+	liqNetDropPct     = 20.0 // OD-1: 선물 총수량이 직전 기준보다 이만큼(%) 이상 줄면 급감
 	telegramMaxChars  = 4096 // Bot API sendMessage: text 1-4096 characters
 	liqSep            = "\n\n"
-	liqFooter         = "※ 알림 끄기: 앱 헷지 표의 알림 토글"
+	liqFooter         = "※ 알림 끄기: 앱 헷지·미매칭 표의 알림 토글"
 
 	liqWatchOK      = "ok"
 	liqWatchNoLiq   = "청산가 없음"
@@ -71,7 +75,7 @@ CREATE TABLE IF NOT EXISTS liq_alert_keys (
     PRIMARY KEY (exchange, symbol)
 );`
 
-// liqKey 토글 단위 = 선물 거래소 + 원시 선물 심볼.
+// liqKey 토글 단위 = 선물 거래소 + 원시 선물 심볼 (D2/PD-5).
 type liqKey struct{ exchange, symbol string }
 
 // liqState 키별 메모리 상태.
@@ -82,6 +86,26 @@ type liqState struct {
 	downSince time.Time // 감시 불가 시작 (zero = 감시 중)
 	downSent  bool      // "감시 불가" 발송됨 → 복구 시 "감시 복구" 1회
 	watch     string
+
+	// 음성 (voiceTiers) — 전송 성공과 무관하게 judge 가 바로 진행. 만드는 곳마다 vTier -1, vRise = s.rise[k]
+	vTier   int // 음성 단계 index (-1 = 단계 밖)
+	vSince  time.Time
+	vBeyond bool
+	vRise   float64 // 마지막으로 말한 불리한 변동 레벨
+
+	// 안전망 (선물 총수량 사라짐·급감) — 행 없음·감시 종료 초기화에도 남긴다. size·vSize 0 = 기준 없음
+	size       float64   // 텔레그램 기준 — 전송 성공 commit 에서만 진행
+	vSize      float64   // 음성 기준 — 바로 진행
+	side, coin string    // 이름 녹음 (마지막으로 본 leg)
+	goneTicks  int       // 총수량 0 을 본 새 스냅샷 수
+	goneAt     time.Time // 마지막으로 센 스냅샷 시각 (같은 스냅샷은 두 번 세지 않는다)
+	goneSpoken bool      // 사라짐을 이미 말함 (텔레그램 재시도 중 다시 말하지 않게)
+}
+
+// liqTarget 감시 대상 선물 leg 와 알림 첫 줄 이름 (헷지 = 코인, 미매칭 = "미매칭 숏"/"미매칭 롱").
+type liqTarget struct {
+	name string
+	leg  *HedgedPositionLeg
 }
 
 // liqItem 알림 1줄. commit 은 이 항목이 든 메시지 (첫) 전송 성공 후 s.mu 하에서 실행된다.
@@ -118,8 +142,15 @@ type LiqAlertService struct {
 	now            func() time.Time
 	send           func(text string) error
 	disabledReason func() error
+	closing        func(exchange, symbol string) bool // 이 앱의 청산이 그 선물 키를 건드리는 중·끝난 지 60초 안 (CloseService.ClosingFutures)
 	interval       time.Duration
 	burstGap       time.Duration // 긴급 반복 전송 간격 (테스트 0)
+
+	// 음성 안내 (liq_voice.go) — 평가는 voice 로 넘기기만 하고 기다리지 않는다
+	voice     chan []voiceItem // 평가 1회의 음성 안내 묶음 → 재생 고루틴
+	voiceDir  string           // 녹음 폴더 (빈 값 = 홈 폴더 모름 → 음성 끔)
+	voiceFlag string           // 켜기·끄기 파일 (liq_alerts.db 옆 voice_alert.json)
+	play      func(ctx context.Context, path string) error
 
 	mu        sync.Mutex
 	on        map[liqKey]bool
@@ -130,13 +161,18 @@ type LiqAlertService struct {
 	running   bool
 	stopCh    chan struct{}
 	doneCh    chan struct{}
+
+	// ADL·강제 청산 (Forced) — WS 읽기 루프에서 불리므로 s.mu 대신 자체 잠금 (evaluate 는 s.mu 를 쥔 채 DB 를 쓴다)
+	forcedMu   sync.Mutex
+	forcedLast map[[3]string]time.Time // 거래소·심볼·종류 → 마지막으로 받은 시각 (60초 중복 제거)
+	forced     []struct {              // 보낼 텔레그램 줄 — 전송 성공 commit 에서만 뺀다
+		text string
+		at   time.Time // 거래소 사건 시각 (zero = 모름)
+	}
 }
 
 // NewLiqAlertService DB 를 열고 저장된 토글/상승 레벨을 불러온다.
-func NewLiqAlertService(dbPath string, posCache *PositionCache, exchangeMgr *ExchangeManager, notifier *notify.TelegramNotifier, logger zerolog.Logger) (*LiqAlertService, error) {
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-		return nil, fmt.Errorf("liq alert db dir: %w", err)
-	}
+func NewLiqAlertService(dbPath string, posCache *PositionCache, exchangeMgr *ExchangeManager, notifier *notify.TelegramNotifier, closing func(exchange, symbol string) bool, logger zerolog.Logger) (*LiqAlertService, error) {
 	db, err := localdb.Open(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("liq alert db open: %w", err)
@@ -149,11 +185,25 @@ func NewLiqAlertService(dbPath string, posCache *PositionCache, exchangeMgr *Exc
 		now:            time.Now,
 		send:           notifier.Send,
 		disabledReason: notifier.DisabledReason,
+		closing:        closing,
 		interval:       5 * time.Second,
 		burstGap:       time.Second, // Telegram Bots FAQ: 한 채팅에 초당 1건 넘게 보내지 말 것
 		on:             make(map[liqKey]bool),
 		rise:           make(map[liqKey]float64),
 		state:          make(map[liqKey]*liqState),
+		forcedLast:     make(map[[3]string]time.Time),
+		voice:          make(chan []voiceItem, 256),
+		voiceFlag:      filepath.Join(filepath.Dir(dbPath), "voice_alert.json"),
+		play: func(ctx context.Context, path string) error {
+			cmd := exec.CommandContext(ctx, "/usr/bin/afplay", path)
+			cmd.Env = []string{} // 복호화된 API 키를 자식에게 물려주지 않는다 (nil 이면 전부 상속)
+			return cmd.Run()
+		},
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		s.voiceDir = filepath.Join(home, "voice-alert", "clips_liq")
+	} else {
+		s.logger.Warn().Err(err).Msg("홈 폴더 모름 — 음성 안내 끔")
 	}
 	if err := s.load(); err != nil {
 		db.Close()
@@ -196,14 +246,10 @@ func (s *LiqAlertService) SetEnabled(exchange, symbol string, enabled bool) erro
 	if !slices.Contains(liqAlertExchanges, exchange) || symbol == "" {
 		return fmt.Errorf("알림 미지원: %q %q", exchange, symbol)
 	}
-	enabledInt := 0
-	if enabled {
-		enabledInt = 1
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, err := s.db.Exec(`INSERT INTO liq_alert_keys (exchange, symbol, enabled) VALUES (?, ?, ?)
-		ON CONFLICT(exchange, symbol) DO UPDATE SET enabled = excluded.enabled`, exchange, symbol, enabledInt); err != nil {
+		ON CONFLICT(exchange, symbol) DO UPDATE SET enabled = excluded.enabled`, exchange, symbol, boolToInt(enabled)); err != nil {
 		return fmt.Errorf("알림 토글 저장 실패: %w", err)
 	}
 	k := liqKey{exchange, symbol}
@@ -235,7 +281,7 @@ func (s *LiqAlertService) Status() LiqAlertStatus {
 	return st
 }
 
-// Start 5초 평가 루프 시작 (세대별 stopCh/doneCh).
+// Start 5초 평가 루프 시작 (RuleEngine 과 같은 세대별 stopCh/doneCh).
 func (s *LiqAlertService) Start(ctx context.Context) {
 	s.mu.Lock()
 	if s.running {
@@ -246,8 +292,13 @@ func (s *LiqAlertService) Start(ctx context.Context) {
 	s.stopCh, s.doneCh, s.running, s.startSent = stopCh, doneCh, true, false
 	s.mu.Unlock()
 
+	voiceCtx, stopVoice := context.WithCancel(ctx)
+	if s.voiceDir != "" {
+		go s.runVoice(voiceCtx)
+	}
 	go func() {
 		defer close(doneCh)
+		defer stopVoice() // 음성 재생도 이 세대와 함께 끝낸다
 		defer func() {
 			s.mu.Lock()
 			if s.doneCh == doneCh {
@@ -291,6 +342,41 @@ func (s *LiqAlertService) Stop() {
 	}
 }
 
+// Forced 거래소 private WS 의 ADL ("adl") / 강제 청산 ("liq") — 키 ON 과 무관, 같은 거래소·심볼·종류는 60초에 1번.
+// WS 읽기 루프에서 불리므로 막지 않고 DB·s.mu 를 건드리지 않는다. 음성은 바로 넘기고 (텔레그램 전달 가능 여부와 무관),
+// 텔레그램 줄은 다음 평가가 보낸다. side = 포지션 방향 (short/long), at = 거래소 사건 시각 (zero = 모름 → 시각 생략).
+func (s *LiqAlertService) Forced(exchange, symbol, side, kind string, at time.Time) {
+	now, key := s.now(), [3]string{exchange, symbol, kind}
+	text, pos := "[ADL 발생] ", "숏"
+	if kind == "liq" {
+		text = "[강제 청산 발생] "
+	}
+	if side == "long" {
+		pos = "롱"
+	}
+	text += exchange + " " + symbol + " " + pos
+	if !at.IsZero() {
+		text += " — " + at.Format("15:04:05")
+	}
+	s.forcedMu.Lock()
+	if now.Sub(s.forcedLast[key]) < time.Minute { // 처음이면 zero 시각 → 한참 전
+		s.forcedMu.Unlock()
+		return
+	}
+	s.forcedLast[key] = now
+	s.forced = append(s.forced, struct {
+		text string
+		at   time.Time
+	}{text, at})
+	s.forcedMu.Unlock()
+
+	select {
+	case s.voice <- []voiceItem{{tone: "crit", side: side, coin: voiceCoin(symbol, false), sentence: kind, plays: 5, lead: voiceSiren}}:
+	default:
+		s.logger.Warn().Str("exchange", exchange).Str("symbol", symbol).Str("kind", kind).Msg("음성 대기열 가득 — 버림")
+	}
+}
+
 // evaluate 1회 평가: 상태 판정은 s.mu 하에서, 전송은 잠금 밖에서, 발송 상태는 성공한 분할분만 기록.
 // stop 이 닫히면 (세대 Stop) 남은 분할은 보내지 않는다.
 func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
@@ -303,18 +389,64 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 	}
 	now := s.now()
 	s.mu.Lock()
-	if len(s.on) == 0 || now.Before(s.retryAt) {
+	if now.Before(s.retryAt) {
+		s.mu.Unlock()
+		return
+	}
+	var items []liqItem
+	s.forcedMu.Lock()
+	for _, f := range s.forced { // ADL·강제 청산 줄: 키 ON 과 무관, 10분 넘게 묵은 줄은 1회만
+		items = append(items, liqItem{f.text, f.at.IsZero() || now.Sub(f.at) <= 10*time.Minute, func() {
+			s.forcedMu.Lock()
+			if i := slices.Index(s.forced, f); i >= 0 {
+				s.forced = slices.Delete(s.forced, i, i+1)
+			}
+			s.forcedMu.Unlock()
+		}})
+	}
+	s.forcedMu.Unlock()
+	if len(s.on) == 0 && len(items) == 0 {
 		s.mu.Unlock()
 		return
 	}
 	snap, refreshed := s.snapshot()
 	stale := now.Sub(refreshed) > liqStaleAfter
-	pairs := make(map[liqKey]*HedgedPositionPair)
+	targets := make(map[liqKey]liqTarget)
+	// 안전망: 키별 선물 leg 수량 합 (MatchedSize·sf 현물 leg 제외) 과 처음 본 leg (이름 녹음용)
+	total, legOf := map[liqKey]float64{}, map[liqKey]*HedgedPositionLeg{}
+	count := func(l *HedgedPositionLeg) {
+		k := liqKey{l.Exchange, l.Symbol}
+		total[k] += l.Size
+		if legOf[k] == nil {
+			legOf[k] = l
+		}
+	}
 	for i := range snap.Pairs {
-		if p := &snap.Pairs[i]; p.PairType == "spot_futures" && p.FuturesLeg != nil {
+		switch p := &snap.Pairs[i]; {
+		case p.PairType == "spot_futures" && p.FuturesLeg != nil:
+			count(p.FuturesLeg)
 			k := liqKey{p.FuturesLeg.Exchange, p.FuturesLeg.Symbol}
-			if pairs[k] == nil {
-				pairs[k] = p // 같은 키 여러 행 → 1건
+			if targets[k].leg == nil {
+				targets[k] = liqTarget{p.Coin, p.FuturesLeg} // 같은 키 여러 행 → 1건
+			}
+		case p.PairType == "futures_futures": // SpotLeg·FuturesLeg 는 LongLeg·ShortLeg 와 같은 leg (position_cache.go) → 한 번씩만
+			for _, l := range []*HedgedPositionLeg{p.LongLeg, p.ShortLeg} {
+				if l != nil {
+					count(l)
+				}
+			}
+		}
+	}
+	for i := range snap.Unmatched { // 헷지 행이 없는 키만 (부분 매칭 잔여분은 헷지 행과 같은 포지션)
+		if u := &snap.Unmatched[i]; u.MarketType == "futures" {
+			count(u)
+			k := liqKey{u.Exchange, u.Symbol}
+			if targets[k].leg == nil {
+				name := "미매칭 숏"
+				if u.Side == "long" {
+					name = "미매칭 롱"
+				}
+				targets[k] = liqTarget{name, u}
 			}
 		}
 	}
@@ -324,17 +456,18 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 		spotFailed = spotFailed || f.Scope == "spot"
 	}
 
-	var items []liqItem
+	var voice []voiceItem
 	keys := s.onKeys()
 	for _, k := range keys {
 		ks := s.state[k]
 		if ks == nil {
-			ks = &liqState{tier: -1}
+			ks = &liqState{tier: -1, vTier: -1, vRise: s.rise[k]}
 			s.state[k] = ks
 		}
-		p := pairs[k]
+		t := targets[k]
+		down := stale || (t.leg == nil && (!up[k.exchange] || futFailed[k.exchange] || spotFailed))
 		switch {
-		case stale || (p == nil && (!up[k.exchange] || futFailed[k.exchange] || spotFailed)):
+		case down:
 			s.setWatch(k, ks, liqWatchDown) // 감시 불가: 단계 상태 유지
 			if ks.downSince.IsZero() {
 				ks.downSince = now
@@ -343,13 +476,16 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 				items = append(items, liqItem{fmt.Sprintf("[감시 불가] %s %s — 60초 넘게 포지션 확인 불가 (단계 상태 유지)", k.exchange, k.symbol), false,
 					func() { ks.downSent = true }})
 			}
-		case p == nil:
-			s.setWatch(k, ks, liqWatchGone) // 진짜 사라짐: 메모리 상태 정리, 토글 유지
-			if ks.downSent {                // 감시 불가를 보냈으면 종료 1건 발송 후 정리
-				items = append(items, liqItem{fmt.Sprintf("[감시 종료 (포지션 없음)] %s %s", k.exchange, k.symbol), false,
-					func() { *ks = liqState{tier: -1, watch: liqWatchGone} }})
+		case t.leg == nil:
+			s.setWatch(k, ks, liqWatchGone) // 진짜 사라짐: 메모리 상태 정리 (안전망 기준만 남김), 토글 유지
+			reset := func() {
+				*ks = liqState{tier: -1, watch: liqWatchGone, vTier: -1, vRise: s.rise[k],
+					size: ks.size, vSize: ks.vSize, side: ks.side, coin: ks.coin, goneTicks: ks.goneTicks, goneAt: ks.goneAt, goneSpoken: ks.goneSpoken}
+			}
+			if ks.downSent { // D9: 감시 불가를 보냈으면 종료 1건 발송 후 정리
+				items = append(items, liqItem{fmt.Sprintf("[감시 종료 (포지션 없음)] %s %s", k.exchange, k.symbol), false, reset})
 			} else {
-				*ks = liqState{tier: -1, watch: liqWatchGone}
+				reset()
 			}
 		default:
 			if ks.downSent {
@@ -358,10 +494,60 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 			} else {
 				ks.downSince = time.Time{}
 			}
-			items = append(items, s.judge(k, ks, p, refreshed, now)...)
+			li, vi := s.judge(k, ks, t, refreshed, now)
+			items, voice = append(items, li...), append(voice, vi...)
+		}
+		if down {
+			continue // 감시 불가·오래된 스냅샷: 안전망 기준 유지
+		}
+
+		// 안전망 (AC-4..6): 선물 총수량이 새 스냅샷 2번 연속 0 (사라짐) 이거나 직전 기준보다 20% 이상 줄면 (급감) 1번.
+		// 음성 기준 (vSize, goneSpoken) 은 바로, 텔레그램 기준 (size) 과 사라짐 정리는 전송 성공 commit 에서.
+		tot, keep := total[k], 1-liqNetDropPct/100
+		if tot == 0 && (ks.size > 0 || ks.vSize > 0) && refreshed.After(ks.goneAt) {
+			ks.goneTicks, ks.goneAt = ks.goneTicks+1, refreshed
+		}
+		vanish, quiet := tot == 0 && ks.goneTicks >= 2, false
+		if vanish || (tot > 0 && (tot <= keep*ks.size || tot <= keep*ks.vSize)) {
+			quiet = s.closing(k.exchange, k.symbol) // 이 앱의 청산 중·끝난 지 60초 안
+			s.forcedMu.Lock()
+			for _, kind := range []string{"adl", "liq"} { // 같은 키의 ADL·강제 청산을 60초 안에 이미 울림
+				quiet = quiet || now.Sub(s.forcedLast[[3]string{k.exchange, k.symbol, kind}]) < time.Minute
+			}
+			s.forcedMu.Unlock()
+		}
+		switch {
+		case quiet: // 소리 없이 기준만 따라간다
+			ks.size, ks.vSize, ks.goneTicks, ks.goneAt, ks.goneSpoken = tot, tot, 0, time.Time{}, false
+		case vanish:
+			if !ks.goneSpoken && ks.vSize > 0 {
+				ks.goneSpoken, ks.vSize = true, 0 // 말했으면 음성 기준은 바로 0 — 텔레그램 재시도 중 더 작게 다시 열어도 "급감"으로 말하지 않는다
+				voice = append(voice, voiceItem{tone: "crit", side: ks.side, coin: ks.coin, sentence: "gone", plays: 5, lead: voiceSiren})
+			}
+			if ks.size > 0 {
+				items = append(items, liqItem{fmt.Sprintf("[포지션 사라짐] %s %s — 직전 수량 %s", k.exchange, k.symbol, fmtPrice(ks.size)), false,
+					func() { ks.size, ks.vSize, ks.goneTicks, ks.goneAt, ks.goneSpoken = 0, 0, 0, time.Time{}, false }})
+			}
+		case tot > 0:
+			if tot <= keep*ks.vSize {
+				voice = append(voice, voiceItem{tone: "crit", side: ks.side, coin: ks.coin, sentence: "cut", plays: 5, lead: voiceSiren})
+			}
+			if before := ks.size; tot <= keep*before {
+				items = append(items, liqItem{fmt.Sprintf("[포지션 급감] %s %s — %s → %s (-%.0f%%)", k.exchange, k.symbol, fmtPrice(before), fmtPrice(tot), (before-tot)/before*100), false,
+					func() { ks.size = tot }})
+			} else {
+				ks.size = tot // 첫 관찰·증가·작은 감소
+			}
+			ks.vSize, ks.goneTicks, ks.goneAt, ks.goneSpoken = tot, 0, time.Time{}, false
+		}
+		if l := legOf[k]; l != nil { // 다음 안내의 이름 — 이번 안내는 저장된 값으로 말했다
+			ks.side, ks.coin = "short", voiceCoin(k.symbol, l.TradFi)
+			if l.Side == "long" {
+				ks.side = "long"
+			}
 		}
 	}
-	if !s.startSent {
+	if !s.startSent && len(keys) > 0 { // 키 없이 ADL·강제 청산 줄만 보낼 때는 시작 메시지를 첫 키까지 아낀다
 		lines := []string{fmt.Sprintf("모니터링 시작 (ON %d개)", len(keys))}
 		for _, k := range keys {
 			line := "- " + k.exchange + " " + k.symbol
@@ -373,6 +559,14 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 		items = append([]liqItem{{strings.Join(lines, "\n"), false, func() { s.startSent = true }}}, items...)
 	}
 	s.mu.Unlock()
+
+	if len(voice) > 0 { // 전송 전에 넘긴다 — 첫 전송 실패·429·긴급 반복이 음성을 버리거나 늦추지 않게. 막지 않음
+		select {
+		case s.voice <- voice:
+		default:
+			s.logger.Warn().Int("items", len(voice)).Msg("음성 대기열 가득 — 버림")
+		}
+	}
 
 	for len(items) > 0 {
 		select {
@@ -423,11 +617,13 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 	}
 }
 
-// judge 감시 가능한 키 1개의 청산 근접/상승 판정. 발송 없는 변화(얕은 이동, 재무장)는 즉시 반영.
-func (s *LiqAlertService) judge(k liqKey, ks *liqState, p *HedgedPositionPair, snapAt, now time.Time) []liqItem {
-	leg := p.FuturesLeg
+// judge 감시 가능한 키 1개의 청산 근접/불리한 변동 (숏 상승, 롱 하락) 판정. 발송 없는 변화(얕은 이동, 재무장)는 즉시 반영.
+// 음성 안내는 따로 돌려주고 음성 상태는 바로 진행한다 (전송 성공과 무관 — commit 을 거치지 않음).
+func (s *LiqAlertService) judge(k liqKey, ks *liqState, tg liqTarget, snapAt, now time.Time) ([]liqItem, []voiceItem) {
+	leg := tg.leg
+	dir := liqDir(leg)
 	mark, entry, lp := leg.MarkPrice, leg.EntryPrice, leg.LiquidationPrice
-	liqOK := lp != nil && validPrice(*lp) // mark ≥ liq 는 거리 ≤ 0 → 최심 단계
+	liqOK := lp != nil && validPrice(*lp) // D8: mark 가 청산가에 닿거나 넘으면 거리 ≤ 0 → 최심 단계
 	switch {
 	case !validPrice(mark) || !validPrice(entry) || (lp != nil && !liqOK):
 		if ks.watch != liqWatchBad {
@@ -441,12 +637,13 @@ func (s *LiqAlertService) judge(k liqKey, ks *liqState, p *HedgedPositionPair, s
 		s.setWatch(k, ks, liqWatchOK)
 	}
 	if !validPrice(mark) {
-		return nil
+		return nil, nil
 	}
 
 	var items []liqItem
+	var voice []voiceItem
 	if liqOK {
-		d := (*lp - mark) / mark * 100
+		d := dir * (*lp - mark) / mark * 100
 		raw := -1
 		for i, t := range liqTiers {
 			if d <= t.pct {
@@ -457,7 +654,7 @@ func (s *LiqAlertService) judge(k liqKey, ks *liqState, p *HedgedPositionPair, s
 		switch {
 		case raw < cur && d > liqTiers[cur].pct+liqTierExitPct:
 			ks.tier, ks.since, ks.beyond = raw, now, false // 얕은 단계로 이동: 발송 없음, 새 단계 주기는 지금부터
-		// 진입, 체류 반복, 또는 최심 단계 체류 중 청산가 도달/초과 (반복을 기다리지 않고 즉시, 주기는 그 발송부터)
+		// 진입, 체류 반복, 또는 최심 단계 체류 중 청산가 도달/초과 (P5e: 반복을 기다리지 않고 즉시, 주기는 그 발송부터)
 		case raw > cur || (d <= 0 && !ks.beyond) || (cur >= 0 && liqTiers[cur].repeat > 0 && now.Sub(ks.since) >= liqTiers[cur].repeat):
 			t := max(raw, cur) // 더 깊은 단계 진입이면 raw, 체류 반복이면 cur
 			next := "없음"
@@ -466,18 +663,43 @@ func (s *LiqAlertService) judge(k liqKey, ks *liqState, p *HedgedPositionPair, s
 			}
 			head := fmt.Sprintf("[청산 근접 ≤%.0f%%]", liqTiers[t].pct)
 			if d <= 0 {
-				head = "[추정 청산가 도달/초과]" // 미리보기(첫 줄)에서 ≤5% 와 구분
+				head = "[추정 청산가 도달/초과]" // D8: 미리보기(첫 줄)에서 ≤5% 와 구분
 			}
-			items = append(items, liqItem{liqLine(head, p, snapAt, next), liqTiers[t].pct <= liqUrgentTierPct,
+			items = append(items, liqItem{liqLine(head, tg, snapAt, next), liqTiers[t].pct <= liqUrgentTierPct,
 				func() { ks.tier, ks.since, ks.beyond = t, now, d <= 0 }})
+		}
+
+		// 음성: 같은 규칙 (진입·도달/초과·체류 반복, +2%p 이탈, 얕은 이동 시 주기 재시작) 을 음성 단계와 자체 필드로
+		vraw := -1
+		for i, t := range voiceTiers {
+			if d <= t.pct {
+				vraw = i
+			}
+		}
+		vcur := ks.vTier
+		switch {
+		case vraw < vcur && d > voiceTiers[vcur].pct+liqTierExitPct:
+			ks.vTier, ks.vSince, ks.vBeyond = vraw, now, false
+		case vraw > vcur || (d <= 0 && !ks.vBeyond) || (vcur >= 0 && voiceTiers[vcur].repeat > 0 && now.Sub(ks.vSince) >= voiceTiers[vcur].repeat):
+			t := max(vraw, vcur)
+			ks.vTier, ks.vSince, ks.vBeyond = t, now, d <= 0
+			vt := voiceTiers[t]
+			v := voiceItem{tone: vt.tone, sentence: fmt.Sprintf("tier_%.0f", vt.pct), plays: vt.plays, lead: vt.lead, depth: t}
+			if d <= 0 {
+				v.sentence, v.plays, v.lead = "tier_0", 10, voiceSiren
+			}
+			voice = append(voice, v)
 		}
 	}
 	if validPrice(entry) {
-		rise := (mark - entry) / entry * 100
-		sent, keep, hit := s.rise[k], 0.0, 0.0
+		rise := dir * (mark - entry) / entry * 100 // 불리한 방향 변동 (숏 상승, 롱 하락)
+		sent, keep, vkeep, hit := s.rise[k], 0.0, 0.0, 0.0
 		for _, lv := range riseLevels {
 			if lv <= sent && rise >= lv-riseRearmPct {
 				keep = lv
+			}
+			if lv <= ks.vRise && rise >= lv-riseRearmPct {
+				vkeep = lv // 음성 자체 레벨의 재무장
 			}
 			if rise >= lv {
 				hit = lv
@@ -487,11 +709,47 @@ func (s *LiqAlertService) judge(k liqKey, ks *liqState, p *HedgedPositionPair, s
 			s.saveRise(k, keep) // 재무장 (발송 없음)
 		}
 		if hit > keep {
-			items = append(items, liqItem{liqLine(fmt.Sprintf("[상승 +%.0f%%]", hit), p, snapAt, "없음"), true,
+			head := fmt.Sprintf("[상승 +%.0f%%]", hit)
+			if dir < 0 {
+				head = fmt.Sprintf("[하락 -%.0f%%]", hit)
+			}
+			items = append(items, liqItem{liqLine(head, tg, snapAt, "없음"), true,
 				func() { s.saveRise(k, hit) }})
 		}
+		ks.vRise = vkeep
+		if hit > vkeep {
+			ks.vRise = hit
+			sentence := fmt.Sprintf("rise_%.0f", hit)
+			if dir < 0 {
+				sentence = fmt.Sprintf("fall_%.0f", hit)
+			}
+			voice = append(voice, voiceItem{tone: "crit", sentence: sentence, plays: 3, lead: voiceBeep}) // OD-1: 비프 + 3회
+		}
 	}
-	return items
+	if len(voice) > 0 {
+		side, coin := "short", voiceCoin(leg.Symbol, leg.TradFi)
+		if dir < 0 {
+			side = "long"
+		}
+		for i := range voice {
+			voice[i].side, voice[i].coin = side, coin
+		}
+	}
+	return items, voice
+}
+
+// voiceCoin 이름 녹음의 코인 (judge, Forced): matchPairs 와 같은 순서 (TradFi 예외는 정규화 전 코인으로 확인).
+// 파일 경로에 쓰이므로 글자·숫자만, 아니면 "" (이름 없는 녹음).
+func voiceCoin(symbol string, tradFi bool) string {
+	coin := extractCoin(symbol)
+	if tradFi && !tradFiExempt[coin] {
+		return "" // TradFi 는 같은 티커 암호화폐 이름으로 말하지 않는다
+	}
+	coin, _ = normalize1000x(coin)
+	if strings.ContainsFunc(coin, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+		return ""
+	}
+	return coin
 }
 
 func (s *LiqAlertService) saveRise(k liqKey, level float64) {
@@ -519,9 +777,9 @@ func (s *LiqAlertService) onKeys() []liqKey {
 	return keys
 }
 
-// liqLine 알림 1줄. 가격은 표와 같은 단위 (÷ PriceScaleFactor), 거리/상승 % 는 factor 무관.
-func liqLine(head string, p *HedgedPositionPair, snapAt time.Time, next string) string {
-	leg := p.FuturesLeg
+// liqLine 알림 1줄 (AC-9). 가격은 표와 같은 단위 (÷ PriceScaleFactor), 거리/상승 % 는 factor 무관.
+func liqLine(head string, tg liqTarget, snapAt time.Time, next string) string {
+	leg := tg.leg
 	f := leg.PriceScaleFactor
 	if !validPrice(f) {
 		f = 1
@@ -529,8 +787,8 @@ func liqLine(head string, p *HedgedPositionPair, snapAt time.Time, next string) 
 	liq, dist, rise := "없음", "-", "-"
 	if lp := leg.LiquidationPrice; lp != nil {
 		liq = fmtPrice(*lp / f)
-		if validPrice(*lp) && *lp > leg.MarkPrice {
-			dist = fmt.Sprintf("%.2f%%", (*lp-leg.MarkPrice)/leg.MarkPrice*100)
+		if d := liqDir(leg) * (*lp - leg.MarkPrice); validPrice(*lp) && d > 0 {
+			dist = fmt.Sprintf("%.2f%%", d/leg.MarkPrice*100)
 		} else if validPrice(*lp) {
 			dist = "≤0%, 추정 청산가 도달/초과"
 		}
@@ -539,8 +797,16 @@ func liqLine(head string, p *HedgedPositionPair, snapAt time.Time, next string) 
 		rise = fmt.Sprintf("%+.2f%%", (leg.MarkPrice-leg.EntryPrice)/leg.EntryPrice*100)
 	}
 	return fmt.Sprintf("%s %s\n%s %s\nmark %s / 청산가 %s (청산까지 %s)\n진입가 %s (진입가 대비 %s) / 레버리지 %dx\n스냅샷 %s / 다음 반복 %s",
-		head, p.Coin, leg.Exchange, leg.Symbol, fmtPrice(leg.MarkPrice/f), liq, dist, fmtPrice(leg.EntryPrice/f), rise,
+		head, tg.name, leg.Exchange, leg.Symbol, fmtPrice(leg.MarkPrice/f), liq, dist, fmtPrice(leg.EntryPrice/f), rise,
 		leg.Leverage, snapAt.Format("15:04:05"), next)
+}
+
+// liqDir 위험 방향: 숏은 가격 상승 (+1), 롱은 하락 (-1).
+func liqDir(leg *HedgedPositionLeg) float64 {
+	if leg.Side == "long" {
+		return -1
+	}
+	return 1
 }
 
 func validPrice(v float64) bool { return v > 0 && !math.IsInf(v, 0) }

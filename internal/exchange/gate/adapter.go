@@ -78,6 +78,35 @@ func (a *Adapter) GetAllBalances(ctx context.Context) (map[string]*exchange.Bala
 	return a.client.GetAllBalances(ctx)
 }
 
+// ========== 현물 주문 ==========
+
+// PlaceSpotOrder 현물 주문
+func (a *Adapter) PlaceSpotOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	clientReq := &exchange.OrderRequest{
+		Symbol:    req.Symbol + "_USDT",
+		Side:      req.Side,
+		OrderType: req.OrderType,
+		Amount:    req.Amount,
+		Price:     req.Price,
+	}
+	return a.client.PlaceSpotOrder(ctx, clientReq)
+}
+
+// ========== 선물 주문 ==========
+
+// PlaceFuturesOrder 선물 주문
+func (a *Adapter) PlaceFuturesOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	clientReq := &exchange.OrderRequest{
+		Symbol:     exchange.ResolveFuturesSymbol("gate", req.Symbol) + "_USDT",
+		Side:       req.Side,
+		OrderType:  req.OrderType,
+		Amount:     req.Amount,
+		Price:      req.Price,
+		ReduceOnly: req.ReduceOnly,
+	}
+	return a.client.PlaceFuturesOrder(ctx, clientReq)
+}
+
 // ========== 포지션 ==========
 
 // GetAllPositions 전체 선물 포지션 조회 (TradFi 선물 표시 포함)
@@ -130,6 +159,36 @@ func (a *Adapter) loadTradFi() (map[string]bool, error) {
 // GetPosition 포지션 조회
 func (a *Adapter) GetPosition(ctx context.Context, symbol string) (*exchange.Position, error) {
 	return a.client.GetPosition(ctx, exchange.ResolveFuturesSymbol("gate", symbol)+"_USDT")
+}
+
+// ClosePosition 포지션 청산
+func (a *Adapter) ClosePosition(symbol string, side exchange.PositionSide) error {
+	ctx := context.Background()
+
+	pos, err := a.GetPosition(ctx, symbol)
+	if err != nil {
+		return fmt.Errorf("포지션 조회 실패: %w", err)
+	}
+
+	if pos == nil || pos.Size == 0 {
+		return fmt.Errorf("청산할 포지션이 없음")
+	}
+
+	orderSide := "sell"
+	if pos.Side == "short" {
+		orderSide = "buy"
+	}
+
+	req := &exchange.OrderRequest{
+		Symbol:     exchange.ResolveFuturesSymbol("gate", symbol) + "_USDT",
+		Side:       orderSide,
+		OrderType:  exchange.OrderTypeMarket,
+		Amount:     pos.Size,
+		ReduceOnly: true,
+	}
+
+	_, err = a.client.PlaceFuturesOrder(ctx, req)
+	return err
 }
 
 // IsUnifiedAccount 이 거래소는 통합 계정이 아님

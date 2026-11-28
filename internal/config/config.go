@@ -48,9 +48,13 @@ type ExchangeConfig struct {
 // TelegramConfig 텔레그램 설정 (기본 비활성).
 // 토큰/채팅 ID 는 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID 환경변수로 주입, SaveConfig 는 저장하지 않음.
 type TelegramConfig struct {
-	Enabled  bool   `mapstructure:"enabled" yaml:"enabled"`
-	BotToken string `mapstructure:"bot_token" yaml:"bot_token"`
-	ChatID   string `mapstructure:"chat_id" yaml:"chat_id"`
+	Enabled          bool   `mapstructure:"enabled" yaml:"enabled"`
+	BotToken         string `mapstructure:"bot_token" yaml:"bot_token"`
+	ChatID           string `mapstructure:"chat_id" yaml:"chat_id"`
+	OnClose          bool   `mapstructure:"on_close" yaml:"on_close"`
+	OnRuleTrigger    bool   `mapstructure:"on_rule_trigger" yaml:"on_rule_trigger"`
+	OnUnmatchedAlert bool   `mapstructure:"on_unmatched_alert" yaml:"on_unmatched_alert"`
+	DailySummary     bool   `mapstructure:"daily_summary" yaml:"daily_summary"`
 }
 
 // PositionConfig 포지션 관리 설정
@@ -63,6 +67,21 @@ type PositionConfig struct {
 type LoggingConfig struct {
 	Level string `mapstructure:"level" yaml:"level"`
 	File  string `mapstructure:"file" yaml:"file"`
+}
+
+// GoogleSheetsConfig Google Sheets 연동 설정
+type GoogleSheetsConfig struct {
+	Enabled         bool   `mapstructure:"enabled" yaml:"enabled" json:"enabled"`
+	CredentialsFile string `mapstructure:"credentials_file" yaml:"credentials_file" json:"credentialsFile"`
+	SpreadsheetID   string `mapstructure:"spreadsheet_id" yaml:"spreadsheet_id" json:"spreadsheetId"`
+}
+
+// CloseWalk close_walk 청산 호가창 walk 설정.
+type CloseWalk struct {
+	Enabled                 bool    `mapstructure:"enabled" yaml:"enabled"`
+	AbsorptionRate          float64 `mapstructure:"absorption_rate" yaml:"absorption_rate"`
+	ImmediateSlippageCapPct float64 `mapstructure:"immediate_slippage_cap_pct" yaml:"immediate_slippage_cap_pct"`
+	StaleThresholdMs        int     `mapstructure:"stale_threshold_ms" yaml:"stale_threshold_ms"`
 }
 
 // Config 전체 설정
@@ -82,6 +101,21 @@ type Config struct {
 
 	// 로깅 설정
 	Logging LoggingConfig `mapstructure:"logging" yaml:"logging"`
+
+	// Google Sheets 설정
+	GoogleSheets GoogleSheetsConfig `mapstructure:"google_sheets" yaml:"google_sheets"`
+
+	// close_walk 청산 호가창 walk 설정 (기본 enabled=false 안전 배포)
+	CloseWalk CloseWalk `mapstructure:"close_walk" yaml:"close_walk"`
+
+	// 병렬 청산(해외-해외) 동작 제어. 한쪽 실패 시 재시도 롤백.
+	ParallelMarketOrder  bool `mapstructure:"parallel_market_order" yaml:"parallel_market_order"`     // default true
+	MarketOrderTimeoutMs int  `mapstructure:"market_order_timeout_ms" yaml:"market_order_timeout_ms"` // default 5000
+	RollbackRetries      int  `mapstructure:"rollback_retries" yaml:"rollback_retries"`               // default 2
+
+	// 미매칭 청산 슬리피지 허용 범위 (%). 오더북 소화 평균가 vs best price 차이가 이 값 초과 시 주문 차단.
+	// 기본 0.3 — 변동성 높을 때 0.3% 이내 기준 적용.
+	MaxSlippagePct float64 `mapstructure:"maxSlippagePct" yaml:"maxSlippagePct"` // default 0.3
 }
 
 // DefaultConfig 기본 설정 반환
@@ -102,7 +136,18 @@ func DefaultConfig() *Config {
 		},
 		Logging: LoggingConfig{
 			Level: "info",
+			File:  "logs/position_manager.log",
 		},
+		CloseWalk: CloseWalk{
+			Enabled:                 false,
+			AbsorptionRate:          40.0,
+			ImmediateSlippageCapPct: 0.5,
+			StaleThresholdMs:        2000,
+		},
+		ParallelMarketOrder:  true,
+		MarketOrderTimeoutMs: 5000,
+		RollbackRetries:      2,
+		MaxSlippagePct:       0.3,
 	}
 }
 
@@ -144,6 +189,24 @@ func resolveConfigPath(path string) string {
 	return path
 }
 
+// validateNoPlaintextKeys config.yaml에 평문 API 키가 있으면 에러 반환.
+// viper.BindEnv/AutomaticEnv 적용 전 raw yaml 파싱 결과에 대해서만 호출할 것.
+func validateNoPlaintextKeys(cfg *Config) error {
+	if cfg.Upbit.APIKey != "" || cfg.Upbit.APISecret != "" {
+		return fmt.Errorf("Upbit API key/secret must not be in config.yaml (use .env)")
+	}
+	if cfg.Bithumb.APIKey != "" || cfg.Bithumb.APISecret != "" {
+		return fmt.Errorf("Bithumb API key/secret must not be in config.yaml (use .env)")
+	}
+	for name, ex := range cfg.Exchanges {
+		if ex.APIKey != "" || ex.APISecret != "" || ex.Passphrase != "" ||
+			ex.Ed25519PrivateKey != "" || ex.WSAPIKey != "" {
+			return fmt.Errorf("exchange %q: API key/secret must not be in config.yaml (use .env)", name)
+		}
+	}
+	return nil
+}
+
 // LoadConfig 설정 파일 로드 (YAML)
 func LoadConfig(path string) (*Config, error) {
 	// .env에서 API 키 로드 -> 환경변수로 설정
@@ -156,6 +219,10 @@ func LoadConfig(path string) (*Config, error) {
 	v.SetConfigFile(path)
 	v.SetConfigType("yaml")
 	v.AutomaticEnv()
+	v.SetDefault("close_walk.enabled", false)
+	v.SetDefault("close_walk.absorption_rate", 40.0)
+	v.SetDefault("close_walk.immediate_slippage_cap_pct", 0.5)
+	v.SetDefault("close_walk.stale_threshold_ms", 2000)
 
 	// 환경변수 바인딩
 	v.BindEnv("upbit.api_key", "UPBIT_API_KEY")
@@ -169,6 +236,20 @@ func LoadConfig(path string) (*Config, error) {
 			return DefaultConfig(), nil
 		}
 		return nil, fmt.Errorf("설정 파일 읽기 실패: %w", err)
+	}
+
+	// 보안: viper BindEnv/AutomaticEnv 적용 전 yaml 원본을 별도 파싱하여 평문 키 검증.
+	// v.Unmarshal 후에는 env 값이 이미 섞여 false-positive 위험이 있어 raw yaml 사용.
+	rawData, readErr := os.ReadFile(path)
+	if readErr != nil {
+		return nil, fmt.Errorf("설정 파일 읽기(검증용) 실패: %w", readErr)
+	}
+	var rawCfg Config
+	if parseErr := yaml.Unmarshal(rawData, &rawCfg); parseErr != nil {
+		return nil, fmt.Errorf("설정 파일 yaml 파싱(검증용) 실패: %w", parseErr)
+	}
+	if err := validateNoPlaintextKeys(&rawCfg); err != nil {
+		return nil, fmt.Errorf("config security violation: %w", err)
 	}
 
 	cfg := DefaultConfig()

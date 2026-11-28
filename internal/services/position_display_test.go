@@ -3,8 +3,8 @@ package services
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/londonpotato1/position-monitor/internal/exchange"
 	"github.com/rs/zerolog"
+	"github.com/londonpotato1/position-monitor/internal/exchange"
 	"testing"
 )
 
@@ -51,7 +51,7 @@ func TestPositionDisplaySplitAndScale(t *testing.T) {
 	}
 }
 
-// PROS(Pharos): Binance/Bybit 선물 PHAROSUSDT 숏이 국내 PROS와 쌍을 이루고, 어댑터 조회 경로도 같은 PHAROS로 변환돼야 한다.
+// PROS(Pharos): Binance/Bybit 선물 PHAROSUSDT 숏이 국내 PROS와 쌍을 이루고, 청산 경로도 같은 PHAROS로 되돌아가야 한다.
 func TestMatchPairsPharosFutures(t *testing.T) {
 	for _, tc := range []struct{ futEx, symbol, wantFutBase string }{
 		{"binance", "PHAROSUSDT", "PHAROS"}, {"bybit", "PHAROSUSDT", "PHAROS"}, {"okx", "PROS-USDT-SWAP", "PROS"},
@@ -65,7 +65,7 @@ func TestMatchPairsPharosFutures(t *testing.T) {
 				t.Fatalf("expected one pair upbit_%s_PROS, no unmatched: %+v", tc.futEx, result)
 			}
 			if base, factor := exchange.ResolveFuturesMapping(tc.futEx, result.Pairs[0].Coin); base != tc.wantFutBase || factor != 1 {
-				t.Fatalf("adapter path resolves %s %s → (%s, %v), want (%s, 1)", tc.futEx, result.Pairs[0].Coin, base, factor, tc.wantFutBase)
+				t.Fatalf("close path resolves %s %s → (%s, %v), want (%s, 1)", tc.futEx, result.Pairs[0].Coin, base, factor, tc.wantFutBase)
 			}
 		})
 	}
@@ -82,7 +82,7 @@ func TestMatchPairsTradFi(t *testing.T) {
 		futures       []futuresPos
 		wantPairs     []string
 		wantLegTradFi bool            // 쌍 안의 선물 다리 TradFi 기대값
-		wantFactor    float64         // 현물-선물 쌍의 1000x 보정 계수
+		wantFactor    float64         // 현선 쌍의 1000x 보정 계수
 		wantUnmatched map[string]bool // "exchange/symbol" → TradFi
 	}{
 		{name: "Meta 주식 숏은 Metadium 현물과 짝짓지 않음",
@@ -169,5 +169,20 @@ func TestMatchPairsTradFi(t *testing.T) {
 				t.Fatalf("unmatched %v, want %v", got, tc.wantUnmatched)
 			}
 		})
+	}
+}
+
+// 미매칭 선물 행은 청산 알림용으로 거래소 청산가를 그대로 싣는다 (가격 보정 계수는 두지 않음).
+func TestMatchPairsUnmatchedFuturesCarriesLiquidationPrice(t *testing.T) {
+	liq := 2.5
+	p := &exchange.Position{Symbol: "1000SHIBUSDT", Side: "long", Size: 10, EntryPrice: 3, MarkPrice: 3, LiquidationPrice: &liq}
+	result := NewPositionCache(nil, 0, zerolog.Nop()).matchPairs(nil,
+		[]futuresPos{{exchange: "binance", coin: extractCoin(p.Symbol), position: p}})
+	if len(result.Unmatched) != 1 {
+		t.Fatalf("want one unmatched leg: %+v", result)
+	}
+	u := result.Unmatched[0]
+	if u.LiquidationPrice == nil || *u.LiquidationPrice != liq || u.PriceScaleFactor != 0 || u.Side != "long" {
+		t.Fatalf("unmatched futures leg = %+v", u)
 	}
 }

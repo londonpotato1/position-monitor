@@ -1,4 +1,4 @@
-// Package bybit - V5 Private WebSocket (wallet + position 실시간 수신)
+// Package bybit - V5 Private WebSocket (wallet + position + execution 실시간 수신)
 package bybit
 
 import (
@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,16 +25,17 @@ const (
 )
 
 // PrivateWS Bybit V5 Private WebSocket
-// wallet + position 이벤트 수신 시 onUpdate() 콜백 호출
+// wallet + position 이벤트 수신 시 onUpdate(), ADL·강제청산 체결(execution) 수신 시 onForced() 호출
 type PrivateWS struct {
 	client   *Client
 	onUpdate func()
+	onForced func(symbol, side, kind string, at time.Time)
 	running  atomic.Bool
 }
 
 // NewPrivateWS PrivateWS 생성
-func NewPrivateWS(client *Client, onUpdate func()) *PrivateWS {
-	return &PrivateWS{client: client, onUpdate: onUpdate}
+func NewPrivateWS(client *Client, onUpdate func(), onForced func(symbol, side, kind string, at time.Time)) *PrivateWS {
+	return &PrivateWS{client: client, onUpdate: onUpdate, onForced: onForced}
 }
 
 // Start 비블로킹으로 스트림 루프 시작
@@ -110,12 +113,12 @@ func (s *PrivateWS) session(ctx context.Context) error {
 	// 4. 구독 메시지 전송
 	subMsg := map[string]interface{}{
 		"op":   "subscribe",
-		"args": []string{"wallet", "position"},
+		"args": []string{"wallet", "position", "execution"},
 	}
 	if err := conn.WriteJSON(subMsg); err != nil {
 		return fmt.Errorf("subscribe 메시지 전송 실패: %w", err)
 	}
-	logger.Debugf("[Bybit PrivateWS] wallet, position 구독 완료")
+	logger.Debugf("[Bybit PrivateWS] wallet, position, execution 구독 요청 전송")
 
 	// 5. ping goroutine (20s 간격)
 	pingCtx, pingCancel := context.WithCancel(ctx)
@@ -138,11 +141,6 @@ func (s *PrivateWS) session(ctx context.Context) error {
 	}()
 
 	// 6. 메시지 읽기 루프
-	type wsEvent struct {
-		Topic string `json:"topic"`
-		Op    string `json:"op"`
-	}
-
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -152,25 +150,89 @@ func (s *PrivateWS) session(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("read error: %w", err)
 		}
+		s.handleMessage(msg)
+	}
+}
 
-		var event wsEvent
-		if err := json.Unmarshal(msg, &event); err != nil {
-			logger.Debugf("[Bybit PrivateWS] JSON 파싱 실패: %v", err)
-			continue
+// firstExecLog 첫 execution 원소 1회 Info — 실제 필드 이름이 docs 와 맞는지 운영 로그로 확인
+var firstExecLog sync.Once
+
+// handleMessage 메시지 1건 처리
+func (s *PrivateWS) handleMessage(msg []byte) {
+	var event struct {
+		Topic   string `json:"topic"`
+		Op      string `json:"op"`
+		Success bool   `json:"success"`
+		RetMsg  string `json:"ret_msg"`
+	}
+	if err := json.Unmarshal(msg, &event); err != nil {
+		logger.Debugf("[Bybit PrivateWS] JSON 파싱 실패: %v", err)
+		return
+	}
+
+	switch event.Topic {
+	case "wallet", "position":
+		logger.Debugf("[Bybit PrivateWS] %s 이벤트 수신 → 캐시 갱신 트리거", event.Topic)
+		s.onUpdate()
+	case "execution":
+		// docs: data 는 배열 (한 메시지에 체결 여러 건). 캐시 갱신 트리거는 wallet/position 이 맡는다
+		var exec struct {
+			Data []struct {
+				Category   string `json:"category"`
+				Symbol     string `json:"symbol"`
+				Side       string `json:"side"`
+				ExecType   string `json:"execType"`
+				CreateType string `json:"createType"`
+				ExecTime   string `json:"execTime"`
+			} `json:"data"`
 		}
-
-		switch event.Topic {
-		case "wallet", "position":
-			logger.Debugf("[Bybit PrivateWS] %s 이벤트 수신 → 캐시 갱신 트리거", event.Topic)
-			s.onUpdate()
-		default:
-			if event.Op == "pong" {
-				logger.Debugf("[Bybit PrivateWS] pong 수신")
-			} else if event.Op == "subscribe" {
-				logger.Debugf("[Bybit PrivateWS] subscribe 응답: %s", string(msg))
-			} else if event.Topic != "" {
-				logger.Debugf("[Bybit PrivateWS] 무시된 토픽: %s", event.Topic)
+		if err := json.Unmarshal(msg, &exec); err != nil {
+			logger.Debugf("[Bybit PrivateWS] execution 파싱 실패: %v", err)
+			return
+		}
+		for _, e := range exec.Data {
+			firstExecLog.Do(func() {
+				logger.Infof("[Bybit PrivateWS] 첫 execution: symbol=%s execType=%s createType=%s", e.Symbol, e.ExecType, e.CreateType)
+			})
+			if e.Category != "linear" {
+				continue
 			}
+			kind := ""
+			switch {
+			case e.ExecType == "AdlTrade" || e.CreateType == "CreateByAdl_PassThrough":
+				kind = "adl"
+			case e.ExecType == "BustTrade" || e.CreateType == "CreateByLiq" || e.CreateType == "CreateByTakeOver_PassThrough":
+				kind = "liq"
+			default:
+				continue
+			}
+			side := ""
+			switch e.Side { // 청산 체결 방향의 반대가 포지션 방향
+			case "Buy":
+				side = "short"
+			case "Sell":
+				side = "long"
+			default:
+				logger.Warnf("[Bybit PrivateWS] %s %s 체결 방향 알 수 없음: %q", e.Symbol, kind, e.Side)
+				continue
+			}
+			var at time.Time // execTime 이 없거나 깨지면 zero — 로컬 시각으로 대신하지 않는다
+			if ms, err := strconv.ParseInt(e.ExecTime, 10, 64); err == nil {
+				at = time.UnixMilli(ms)
+			}
+			s.onForced(e.Symbol, side, kind, at)
+		}
+	default:
+		if event.Op == "pong" {
+			logger.Debugf("[Bybit PrivateWS] pong 수신")
+		} else if event.Op == "subscribe" {
+			if event.Success {
+				logger.Infof("[Bybit PrivateWS] subscribe 응답: success=true ret_msg=%q", event.RetMsg)
+			} else {
+				logger.Warnf("[Bybit PrivateWS] subscribe 실패: success=false ret_msg=%q", event.RetMsg)
+			}
+		} else if event.Topic != "" {
+			logger.Debugf("[Bybit PrivateWS] 무시된 토픽: %s", event.Topic)
 		}
 	}
 }

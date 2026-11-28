@@ -4,6 +4,7 @@
 package bithumb
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -14,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -43,6 +45,10 @@ type Client struct {
 	// 마켓 정보 캐시
 	markets map[string]MarketInfo
 	mu      sync.RWMutex
+
+	// 심볼별 호가단위 캐시
+	tickSizes   map[string]float64
+	tickSizesMu sync.RWMutex
 }
 
 // MarketInfo 마켓 정보
@@ -60,9 +66,28 @@ func NewClient(apiKey, apiSecret string, lg *logger.Logger) *Client {
 		client: &http.Client{
 			Timeout: 5 * time.Second,
 		},
-		logger:  lg,
-		markets: make(map[string]MarketInfo),
+		logger:    lg,
+		markets:   make(map[string]MarketInfo),
+		tickSizes: make(map[string]float64),
 	}
+}
+
+// 빗썸 호가 단위 테이블 (2025.03 실측 기준)
+var bithumbTickSizeTable = []struct {
+	threshold float64
+	tickSize  float64
+}{
+	{1_000_000, 1000},
+	{500_000, 500},
+	{100_000, 100},
+	{50_000, 50},
+	{10_000, 10},
+	{5_000, 5},
+	{1_000, 1},
+	{100, 1},
+	{10, 0.01},
+	{1, 0.001},
+	{0, 0.0001},
 }
 
 // base64UrlEncode Base64 URL 인코딩 (패딩 제거)
@@ -384,6 +409,265 @@ func (c *Client) GetAllBalances(ctx context.Context) (map[string]*exchange.Balan
 	return result, nil
 }
 
+// PlaceOrder 주문 실행
+func (c *Client) PlaceOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	market := FormatSymbol(req.Symbol)
+
+	// 빗썸 주문 방향: bid(매수), ask(매도)
+	side := "ask"
+	if req.Side == "buy" || req.Side == "BUY" {
+		side = "bid"
+	}
+
+	params := map[string]string{
+		"market":   market,
+		"side":     side,
+		"ord_type": string(req.OrderType),
+	}
+
+	if req.OrderType == exchange.OrderTypeLimit {
+		if req.Price <= 0 {
+			return &exchange.OrderResult{
+				Success: false,
+				Message: "지정가 주문에는 가격이 필요합니다",
+			}, nil
+		}
+
+		// 호가단위 동적 조회 (캐시 우선)
+		c.tickSizesMu.RLock()
+		_, hasCache := c.tickSizes[strings.ToUpper(req.Symbol)]
+		c.tickSizesMu.RUnlock()
+		if !hasCache {
+			if _, err := c.LoadTickSizeForSymbol(ctx, req.Symbol); err != nil {
+				c.log(fmt.Sprintf("[%s] 호가단위 조회 실패, 테이블 폴백: %v", req.Symbol, err), "warning")
+			}
+		}
+		adjustedPrice := c.AdjustPrice(req.Price, req.Side, req.Symbol)
+		params["price"] = strconv.FormatFloat(adjustedPrice, 'f', -1, 64)
+		params["volume"] = strconv.FormatFloat(req.Amount, 'f', -1, 64)
+	} else {
+		// 시장가 주문
+		if side == "bid" {
+			params["ord_type"] = "price"
+			params["price"] = strconv.FormatInt(int64(req.Price), 10)
+		} else {
+			params["volume"] = strconv.FormatFloat(req.Amount, 'f', -1, 64)
+		}
+	}
+
+	// 재시도 로직
+	const maxRetries = 2
+	var lastErr error
+
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		headers := c.createAuthHeaders(params)
+		jsonBody, err := json.Marshal(params)
+		if err != nil {
+			return nil, err
+		}
+		reqURL := BaseURL + "/orders"
+
+		httpReq, err := http.NewRequestWithContext(ctx, "POST", reqURL, bytes.NewReader(jsonBody))
+		if err != nil {
+			return nil, err
+		}
+		httpReq.Header = headers
+
+		resp, err := c.client.Do(httpReq)
+		if err != nil {
+			lastErr = err
+			c.log(fmt.Sprintf("주문 시도 %d/%d 실패: %v", attempt+1, maxRetries+1, err), "warning")
+			if attempt < maxRetries {
+				time.Sleep(500 * time.Millisecond)
+				continue
+			}
+			break
+		}
+
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		var orderResp struct {
+			UUID           string `json:"uuid"`
+			Side           string `json:"side"`
+			OrdType        string `json:"ord_type"`
+			State          string `json:"state"`
+			Volume         string `json:"volume"`
+			Price          string `json:"price"`
+			ExecutedVolume string `json:"executed_volume"`
+			AvgPrice       string `json:"avg_price"`
+		}
+
+		if err := json.Unmarshal(body, &orderResp); err != nil {
+			return &exchange.OrderResult{
+				Success: false,
+				Symbol:  req.Symbol,
+				Side:    req.Side,
+				Message: fmt.Sprintf("parse error: %v, body: %s", err, string(body)),
+			}, nil
+		}
+
+		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated || orderResp.UUID != "" {
+			filled, parseErr := strconv.ParseFloat(orderResp.ExecutedVolume, 64)
+			if parseErr != nil {
+				log.Printf("[WARN] Bithumb ParseFloat failed for executedVolume %q: %v", orderResp.ExecutedVolume, parseErr)
+			}
+			avgPrice, parseErr := strconv.ParseFloat(orderResp.AvgPrice, 64)
+			if parseErr != nil {
+				log.Printf("[WARN] Bithumb ParseFloat failed for avgPrice %q: %v", orderResp.AvgPrice, parseErr)
+			}
+
+			return &exchange.OrderResult{
+				Success:  true,
+				OrderID:  orderResp.UUID,
+				Symbol:   req.Symbol,
+				Side:     req.Side,
+				Amount:   req.Amount,
+				Price:    req.Price,
+				Filled:   filled,
+				AvgPrice: avgPrice,
+				Status:   orderResp.State,
+				Message:  "주문 성공",
+			}, nil
+		}
+
+		// state가 있으면 주문 접수된 것
+		if orderResp.State != "" {
+			filled, parseErr := strconv.ParseFloat(orderResp.ExecutedVolume, 64)
+			if parseErr != nil {
+				log.Printf("[WARN] Bithumb ParseFloat failed for executedVolume %q: %v", orderResp.ExecutedVolume, parseErr)
+			}
+			return &exchange.OrderResult{
+				Success: true,
+				OrderID: orderResp.UUID,
+				Symbol:  req.Symbol,
+				Side:    req.Side,
+				Amount:  req.Amount,
+				Price:   req.Price,
+				Filled:  filled,
+				Status:  orderResp.State,
+				Message: "주문 접수",
+			}, nil
+		}
+
+		// API 에러는 재시도 불필요
+		return &exchange.OrderResult{
+			Success: false,
+			Symbol:  req.Symbol,
+			Side:    req.Side,
+			Message: fmt.Sprintf("주문 실패: %s", string(body)),
+		}, nil
+	}
+
+	return &exchange.OrderResult{
+		Success: false,
+		Symbol:  req.Symbol,
+		Side:    req.Side,
+		Message: fmt.Sprintf("주문 실패 (재시도 %d회): %v", maxRetries, lastErr),
+	}, nil
+}
+
+// CancelOrder 주문 취소
+func (c *Client) CancelOrder(ctx context.Context, orderID, symbol string) error {
+	params := map[string]string{"uuid": orderID}
+	headers := c.createAuthHeaders(params)
+
+	req, err := http.NewRequestWithContext(ctx, "DELETE", BaseURL+"/order?uuid="+orderID, nil)
+	if err != nil {
+		return err
+	}
+	req.Header = headers
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("cancel failed: %s", string(body))
+	}
+
+	return nil
+}
+
+// GetOrderStatus 주문 상태 조회
+func (c *Client) GetOrderStatus(ctx context.Context, orderID, symbol string) (*exchange.OrderResult, error) {
+	params := map[string]string{"uuid": orderID}
+	headers := c.createAuthHeaders(params)
+
+	req, err := http.NewRequestWithContext(ctx, "GET", BaseURL+"/order?uuid="+orderID, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header = headers
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("status query failed: %s", string(body))
+	}
+
+	var orderResp struct {
+		UUID           string `json:"uuid"`
+		Side           string `json:"side"`
+		OrdType        string `json:"ord_type"`
+		State          string `json:"state"`
+		Volume         string `json:"volume"`
+		Price          string `json:"price"`
+		ExecutedVolume string `json:"executed_volume"`
+		AvgPrice       string `json:"avg_price"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&orderResp); err != nil {
+		return nil, err
+	}
+
+	amount, err := strconv.ParseFloat(orderResp.Volume, 64)
+	if err != nil {
+		log.Printf("[WARN] Bithumb ParseFloat failed for volume %q: %v", orderResp.Volume, err)
+	}
+	orderPrice, err := strconv.ParseFloat(orderResp.Price, 64)
+	if err != nil {
+		log.Printf("[WARN] Bithumb ParseFloat failed for price %q: %v", orderResp.Price, err)
+	}
+	filled, err := strconv.ParseFloat(orderResp.ExecutedVolume, 64)
+	if err != nil {
+		log.Printf("[WARN] Bithumb ParseFloat failed for executedVolume %q: %v", orderResp.ExecutedVolume, err)
+	}
+	avgPrice, err := strconv.ParseFloat(orderResp.AvgPrice, 64)
+	if err != nil {
+		log.Printf("[WARN] Bithumb ParseFloat failed for avgPrice %q: %v", orderResp.AvgPrice, err)
+	}
+
+	status := orderResp.State
+	switch status {
+	case "done":
+		status = "filled"
+	case "cancel":
+		status = "cancelled"
+	}
+
+	return &exchange.OrderResult{
+		Success:  true,
+		OrderID:  orderID,
+		Symbol:   symbol,
+		Side:     orderResp.Side,
+		Amount:   amount,
+		Price:    orderPrice,
+		Filled:   filled,
+		AvgPrice: avgPrice,
+		Status:   status,
+		Message:  "조회 성공",
+	}, nil
+}
+
 // GetAvailableMarkets 사용 가능한 KRW 마켓 심볼 리스트
 func (c *Client) GetAvailableMarkets() []string {
 	c.mu.RLock()
@@ -418,3 +702,144 @@ func (c *Client) log(msg, level string, args ...interface{}) {
 	}
 }
 
+// LoadTickSizeForSymbol 특정 심볼의 호가단위를 API로 조회
+func (c *Client) LoadTickSizeForSymbol(ctx context.Context, symbol string) (float64, error) {
+	if c.apiKey == "" || c.apiSecret == "" {
+		return 0, fmt.Errorf("credentials not configured")
+	}
+
+	market := FormatSymbol(symbol)
+	params := map[string]string{"market": market}
+	headers := c.createAuthHeaders(params)
+
+	req, err := http.NewRequestWithContext(ctx, "GET", BaseURL+"/orders/chance?market="+market, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header = headers
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("status %d", resp.StatusCode)
+	}
+
+	var data struct {
+		Market struct {
+			Bid struct {
+				PriceUnit string `json:"price_unit"`
+			} `json:"bid"`
+		} `json:"market"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		return 0, err
+	}
+
+	if data.Market.Bid.PriceUnit != "" {
+		priceUnit, err := strconv.ParseFloat(data.Market.Bid.PriceUnit, 64)
+		if err == nil {
+			c.tickSizesMu.Lock()
+			c.tickSizes[strings.ToUpper(symbol)] = priceUnit
+			c.tickSizesMu.Unlock()
+
+			c.log(fmt.Sprintf("[%s] 호가단위 조회 성공: %v", symbol, priceUnit), "info")
+			return priceUnit, nil
+		}
+	}
+
+	return 0, fmt.Errorf("호가단위를 찾을 수 없음")
+}
+
+// GetTickSize 호가단위 반환 (캐시 우선, 기본 테이블 폴백)
+func (c *Client) GetTickSize(price float64, symbol string) float64 {
+	if symbol != "" {
+		c.tickSizesMu.RLock()
+		if tickSize, ok := c.tickSizes[strings.ToUpper(symbol)]; ok {
+			c.tickSizesMu.RUnlock()
+			return tickSize
+		}
+		c.tickSizesMu.RUnlock()
+	}
+
+	for _, entry := range bithumbTickSizeTable {
+		if price >= entry.threshold {
+			return entry.tickSize
+		}
+	}
+	return 0.001
+}
+
+// AdjustPrice 호가 단위에 맞게 가격 조정
+func (c *Client) AdjustPrice(price float64, side string, symbol string) float64 {
+	tick := c.GetTickSize(price, symbol)
+
+	if tick < 1 {
+		if side == "buy" || side == "BUY" || side == "bid" {
+			return math.Ceil(price/tick) * tick
+		}
+		return math.Floor(price/tick) * tick
+	}
+
+	if side == "buy" || side == "BUY" || side == "bid" {
+		remainder := int64(price) % int64(tick)
+		if remainder != 0 {
+			return float64((int64(price)/int64(tick) + 1) * int64(tick))
+		}
+		return price
+	}
+	return float64(int64(price) / int64(tick) * int64(tick))
+}
+
+// CheckMarketOrderSupport 시장가 주문 지원 여부 확인
+func (c *Client) CheckMarketOrderSupport(ctx context.Context, symbol string) (*exchange.MarketOrderSupport, error) {
+	market := FormatSymbol(symbol)
+	params := map[string]string{"market": market}
+	headers := c.createAuthHeaders(params)
+
+	values := url.Values{}
+	values.Set("market", market)
+	req, err := http.NewRequestWithContext(ctx, "GET", BaseURL+"/orders/chance?"+values.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header = headers
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
+	}
+
+	var data struct {
+		Market struct {
+			BidTypes []string `json:"bid_types"`
+			AskTypes []string `json:"ask_types"`
+		} `json:"market"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		return nil, err
+	}
+
+	result := &exchange.MarketOrderSupport{}
+	for _, t := range data.Market.BidTypes {
+		if t == "price" {
+			result.BidMarketOrder = true
+		}
+	}
+	for _, t := range data.Market.AskTypes {
+		if t == "market" {
+			result.AskMarketOrder = true
+		}
+	}
+	return result, nil
+}

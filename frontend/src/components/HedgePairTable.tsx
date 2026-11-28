@@ -3,15 +3,16 @@
 // ============================================================
 
 import React, { useState } from 'react'
-import type { HedgedPositionPair } from '../types'
+import type { HedgedPositionPair, CloseModalTarget } from '../types'
 import { usePositionStore } from '../stores/positionStore'
-import { getExchangeColor } from './ExchangeBadge'
+import ExchangeBadge, { getExchangeColor } from './ExchangeBadge'
 import PnLDisplay from './PnLDisplay'
+import CloseModal from './CloseModal'
 import { positionNotional, totalPositionNotional, formatNotional, formatPositionPrice, formatQty } from './positionDisplay'
 
 const SMALL_QTY_THRESHOLD = 1.0
 const EXEMPT_COINS = new Set(['BTC', 'ETH'])
-const ALERT_ERROR_STYLE = {
+export const ALERT_ERROR_STYLE = {
   backgroundColor: '#3d1a1a', color: '#f85149',
   borderLeft: '1px solid #30363d', borderRight: '1px solid #30363d', borderBottom: '1px solid #6b1f1f',
 }
@@ -37,9 +38,11 @@ interface Props {
 }
 
 export default function HedgePairTable({ pairs }: Props) {
-  const { hideSmallPairs, setHideSmallPairs, refreshPositions, liqAlert, liqAlertError, setLiqAlert } = usePositionStore()
+  const { hideSmallPairs, setHideSmallPairs, refreshPositions, closePair, liqAlert, liqAlertError, setLiqAlert, unmatched } = usePositionStore()
   const [refreshing, setRefreshing] = useState(false)
   const [alertToggleError, setAlertToggleError] = useState<string | null>(null)
+  const [modal, setModal] = useState<CloseModalTarget | null>(null)
+  const [closingIds, setClosingIds] = useState<Set<string>>(new Set())
   const [sortKey, setSortKey] = useState<SortKey>('coin')
   const [sortDir, setSortDir] = useState<SortDir>('asc')
 
@@ -74,6 +77,8 @@ export default function HedgePairTable({ pairs }: Props) {
   // 알림 키 = 선물 거래소 + 원시 선물 심볼. 같은 키의 행은 같은 상태를 보이고 함께 토글된다.
   const watchByKey = new Map((liqAlert?.keys ?? []).map(k => [`${k.exchange} ${k.symbol}`, k.watch]))
   const rowKeys = new Set(sfPairs.map(p => p.futuresLeg ? `${p.futuresLeg.exchange} ${p.futuresLeg.symbol}` : ''))
+  // 미매칭 표에 행이 있는 선물 키는 그 표에서 토글한다 → "현재 행 없음" 에서 제외
+  unmatched.filter(u => u.marketType === 'futures').forEach(u => rowKeys.add(`${u.exchange} ${u.symbol}`))
   const rowlessOnKeys = (liqAlert?.keys ?? []).filter(k => !rowKeys.has(`${k.exchange} ${k.symbol}`))
 
   const toggleAlert = async (exchange: string, symbol: string, enabled: boolean) => {
@@ -89,6 +94,32 @@ export default function HedgePairTable({ pairs }: Props) {
     if (refreshing) return
     setRefreshing(true)
     try { await refreshPositions() } finally { setRefreshing(false) }
+  }
+
+  const handleGradualClick = (p: HedgedPositionPair) => {
+    setModal({
+      type: 'gradual',
+      pairId: p.pairId,
+      coin: p.coin,
+      matchedSize: p.matchedSize,
+      spotExchange: (p.spotLeg ?? p.longLeg)?.exchange,
+      futuresExchange: (p.futuresLeg ?? p.shortLeg)?.exchange,
+      direction: p.direction,
+    })
+  }
+
+  const handleModalConfirm = async (size: number, thresholdPct: number) => {
+    if (!modal?.pairId) return
+    const id = modal.pairId
+    const maxSize = modal.matchedSize ?? modal.size ?? 0
+    const fullClose = maxSize > 0 && size >= maxSize * 0.9999999
+    setModal(null)
+    setClosingIds(prev => new Set(prev).add(id))
+    try {
+      await closePair(id, size, fullClose, thresholdPct)
+    } finally {
+      setClosingIds(prev => { const s = new Set(prev); s.delete(id); return s })
+    }
   }
 
   return (
@@ -134,6 +165,8 @@ export default function HedgePairTable({ pairs }: Props) {
         <span className="mr-2 font-mono text-xs whitespace-nowrap" style={{ color: '#adbac7' }}>
           포지션 규모: {formatNotional(totalNotional)} USDT
         </span>
+
+        {/* TODO(Wave 별도): CloseAllPairs backend 구현 후 버튼 복원 */}
       </div>
 
       {/* 청산/상승 알림: 조회 실패, 토글 실패, 전달 불가 배너, 행 없는 ON 키 */}
@@ -210,6 +243,7 @@ export default function HedgePairTable({ pairs }: Props) {
                 <th className="px-3 py-2 text-right font-medium whitespace-nowrap">포지션 규모 (USDT)</th>
                 <th className="px-3 py-2 text-right font-medium whitespace-nowrap">청산가 (USDT)</th>
                 <th className="px-3 py-2 text-center font-medium">알림</th>
+                <th className="px-3 py-2 text-right font-medium"></th>
               </tr>
             </thead>
             <tbody>
@@ -218,6 +252,7 @@ export default function HedgePairTable({ pairs }: Props) {
                 const leg2 = p.futuresLeg ?? p.shortLeg
                 const dirLabel = p.direction === 'normal' ? 'SHORT' : 'LONG'
                 const dirColor = dirLabel === 'SHORT' ? '#f85149' : '#3fb950'
+                const isClosing = closingIds.has(p.pairId)
                 const rowBg = i % 2 === 0 ? '#0d1117' : '#0d1420'
                 const fLeg = p.futuresLeg
                 const alertWatch = fLeg ? watchByKey.get(`${fLeg.exchange} ${fLeg.symbol}`) : undefined // undefined = OFF
@@ -281,6 +316,16 @@ export default function HedgePairTable({ pairs }: Props) {
                         <span className="ml-1.5" style={{ color: '#d29922' }}>{alertWatch}</span>
                       )}
                     </td>
+                    <td className="px-3 py-2 text-right">
+                      <button
+                        disabled={isClosing}
+                        onClick={() => handleGradualClick(p)}
+                        className="px-2 py-0.5 rounded text-xs font-semibold disabled:opacity-40"
+                        style={{ backgroundColor: '#b91c1c', color: '#fff' }}
+                      >
+                        {isClosing ? '...' : '청산'}
+                      </button>
+                    </td>
                   </tr>
                 )
               })}
@@ -288,6 +333,12 @@ export default function HedgePairTable({ pairs }: Props) {
           </table>
         </div>
       )}
+
+      <CloseModal
+        target={modal}
+        onConfirm={handleModalConfirm}
+        onCancel={() => setModal(null)}
+      />
     </section>
   )
 }

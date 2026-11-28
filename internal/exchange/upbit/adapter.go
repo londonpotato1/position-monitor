@@ -6,12 +6,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/londonpotato1/position-monitor/internal/exchange"
+	"github.com/londonpotato1/position-monitor/internal/price"
 )
 
 // Adapter 업비트 어댑터 (DomesticExchange 인터페이스 구현)
@@ -63,6 +67,37 @@ func (a *Adapter) GetTicker(ctx context.Context, symbol string) (*exchange.Ticke
 		Change24h: t.SignedChangeRate * 100,
 		Timestamp: time.UnixMilli(t.Timestamp),
 	}, nil
+}
+
+// GetKRWPrices KRW 마켓 전체 현재가를 한 번의 요청으로 조회 (코인 → trade_price)
+// KRW 마켓이 없는 코인은 결과에 없다.
+func (a *Adapter) GetKRWPrices(ctx context.Context) (map[string]float64, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", BaseURL+"/ticker/all?quote_currencies=KRW", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := a.client.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("API 오류 (%d): %s", resp.StatusCode, string(body))
+	}
+
+	var tickers []TickerResponse
+	if err := json.Unmarshal(body, &tickers); err != nil {
+		return nil, err
+	}
+	prices := make(map[string]float64, len(tickers))
+	for _, t := range tickers {
+		prices[strings.TrimPrefix(t.Market, "KRW-")] = t.TradePrice
+	}
+	return prices, nil
 }
 
 // GetOrderbook 오더북 조회 (REST)
@@ -167,6 +202,92 @@ func (a *Adapter) GetAllBalances(ctx context.Context) (map[string]*exchange.Bala
 	}
 
 	return balances, nil
+}
+
+// PlaceOrder 주문
+func (a *Adapter) PlaceOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	market := "KRW-" + req.Symbol
+
+	side := "bid"
+	if req.Side == "sell" {
+		side = "ask"
+	}
+
+	var ordType, volume, priceStr string
+
+	if req.OrderType == exchange.OrderTypeMarket {
+		if side == "bid" {
+			ordType = "price"
+			volume = ""
+			priceStr = strconv.FormatInt(int64(req.Price), 10)
+		} else {
+			ordType = "market"
+			volume = fmt.Sprintf("%.8f", req.Amount)
+			priceStr = ""
+		}
+	} else {
+		ordType = "limit"
+		volume = fmt.Sprintf("%.8f", req.Amount)
+		adjustedPrice := price.AdjustTickSize(req.Price, "upbit", req.Side)
+		priceStr = strconv.FormatFloat(adjustedPrice, 'f', -1, 64)
+	}
+
+	order, err := a.client.PlaceOrder(market, side, volume, priceStr, ordType)
+	if err != nil {
+		return &exchange.OrderResult{
+			Success: false,
+			Message: err.Error(),
+		}, err
+	}
+
+	filled, _ := strconv.ParseFloat(order.ExecutedVolume, 64)
+	avgPrice, _ := strconv.ParseFloat(order.AvgPrice, 64)
+
+	return &exchange.OrderResult{
+		Success:  true,
+		OrderID:  order.UUID,
+		Symbol:   req.Symbol,
+		Side:     req.Side,
+		Amount:   req.Amount,
+		Price:    req.Price,
+		Filled:   filled,
+		AvgPrice: avgPrice,
+		Status:   order.State,
+	}, nil
+}
+
+// CancelOrder 주문 취소
+func (a *Adapter) CancelOrder(ctx context.Context, orderID, symbol string) error {
+	_, err := a.client.CancelOrder(orderID)
+	return err
+}
+
+// GetOrderStatus 주문 상태 조회
+func (a *Adapter) GetOrderStatus(ctx context.Context, orderID, symbol string) (*exchange.OrderResult, error) {
+	order, err := a.client.GetOrder(orderID)
+	if err != nil {
+		return nil, err
+	}
+
+	filled, _ := strconv.ParseFloat(order.ExecutedVolume, 64)
+	avgPrice, _ := strconv.ParseFloat(order.AvgPrice, 64)
+	amount, _ := strconv.ParseFloat(order.Volume, 64)
+	price, _ := strconv.ParseFloat(order.Price, 64)
+
+	status := order.State
+	success := status == "done" || status == "cancel"
+
+	return &exchange.OrderResult{
+		Success:  success,
+		OrderID:  order.UUID,
+		Symbol:   symbol,
+		Side:     order.Side,
+		Amount:   amount,
+		Price:    price,
+		Filled:   filled,
+		AvgPrice: avgPrice,
+		Status:   status,
+	}, nil
 }
 
 // GetAvailableMarkets 마켓 목록

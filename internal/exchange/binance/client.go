@@ -15,15 +15,24 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/londonpotato1/position-monitor/internal/exchange"
+	"github.com/londonpotato1/position-monitor/pkg/logger"
 )
 
 const (
 	SpotBaseURL    = "https://api.binance.com"
 	FuturesBaseURL = "https://fapi.binance.com"
+)
+
+// 호스트별 429/418 back-off 기한. 한도가 IP 단위이고 재연결마다 Client 를 새로 만들므로
+// 인스턴스가 아니라 프로세스 전역으로 둔다.
+var (
+	backoffMu    sync.Mutex
+	backoffUntil = map[string]time.Time{}
 )
 
 // Client Binance REST API 클라이언트
@@ -66,22 +75,9 @@ func (c *Client) IsConnected() bool {
 	return c.connected.Load()
 }
 
-// Disconnect 연결 상태 초기화
-func (c *Client) Disconnect() {
-	c.connected.Store(false)
-}
-
 // ResolveFuturesBase 현물 base를 선물 base로 변환 (중앙 레지스트리 위임)
 func ResolveFuturesBase(base string) string {
 	return exchange.ResolveFuturesSymbol("binance", base)
-}
-
-// FormatSymbol 심볼 형식 변환 (base -> BASEUSDT)
-func (c *Client) FormatSymbol(base, marketType string) string {
-	if marketType == "futures" || marketType == "linear" {
-		return exchange.ResolveFuturesSymbol("binance", base) + "USDT"
-	}
-	return base + "USDT"
 }
 
 // sign HMAC-SHA256 서명 생성
@@ -91,21 +87,68 @@ func (c *Client) sign(queryString string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// publicRequest 공개 API 요청
-func (c *Client) publicRequest(baseURL, endpoint string) ([]byte, error) {
-	resp, err := c.client.Get(baseURL + endpoint)
+// send 모든 REST 요청이 지나는 관문. 요청 호스트가 429/418 back-off 기한 안이면 보내지 않고 에러를 돌려준다.
+// 응답의 X-MBX-USED-WEIGHT-* 는 로그만 남기고, 429/418 + Retry-After(초) 는 그 호스트의 기한을 늘린다.
+func (c *Client) send(req *http.Request) (int, []byte, error) {
+	host := req.URL.Host
+	backoffMu.Lock()
+	wait := time.Until(backoffUntil[host])
+	backoffMu.Unlock()
+	if wait > 0 {
+		return 0, nil, fmt.Errorf("Binance rate-limit back-off 중: %s 요청 보류 (%.0f초 남음)", host, math.Ceil(wait.Seconds()))
+	}
+
+	resp, err := c.client.Do(req)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
 
+	var used []string
+	for name, v := range resp.Header {
+		if strings.HasPrefix(strings.ToUpper(name), "X-MBX-USED-WEIGHT-") {
+			used = append(used, name+"="+strings.Join(v, ","))
+		}
+	}
+	weights := strings.Join(used, " ")
+	if weights != "" {
+		logger.Debugf("[Binance] %s used weight: %s", host, weights)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusTeapot {
+		retryAfter := resp.Header.Get("Retry-After")
+		if secs, err := strconv.Atoi(retryAfter); err == nil {
+			until := time.Now().Add(time.Duration(secs) * time.Second)
+			backoffMu.Lock()
+			if until.After(backoffUntil[host]) {
+				backoffUntil[host] = until
+			}
+			backoffMu.Unlock()
+			logger.Warnf("[Binance] HTTP %d %s: Retry-After=%ss 동안 이 호스트로 보내지 않음 (used weight: %s)", resp.StatusCode, host, retryAfter, weights)
+		} else {
+			logger.Warnf("[Binance] HTTP %d %s: Retry-After 없음/해석 불가(%q) — 대기 없이 계속 (used weight: %s)", resp.StatusCode, host, retryAfter, weights)
+		}
+	}
+
 	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return 0, nil, err
+	}
+	return resp.StatusCode, body, nil
+}
+
+// publicRequest 공개 API 요청
+func (c *Client) publicRequest(baseURL, endpoint string) ([]byte, error) {
+	req, err := http.NewRequest("GET", baseURL+endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	status, body, err := c.send(req)
 	if err != nil {
 		return nil, err
 	}
 
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(body))
+	if status >= 400 {
+		return nil, fmt.Errorf("API error %d: %s", status, string(body))
 	}
 
 	var apiErr struct {
@@ -123,7 +166,7 @@ func (c *Client) publicRequest(baseURL, endpoint string) ([]byte, error) {
 func (c *Client) signedRequest(baseURL, method, endpoint string, params url.Values) ([]byte, error) {
 	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
 	params.Set("timestamp", timestamp)
-	params.Set("recvWindow", "5000")
+	params.Set("recvWindow", "10000")
 
 	queryString := params.Encode()
 	signature := c.sign(queryString)
@@ -146,19 +189,13 @@ func (c *Client) signedRequest(baseURL, method, endpoint string, params url.Valu
 
 	req.Header.Set("X-MBX-APIKEY", c.apiKey)
 
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
+	status, body, err := c.send(req)
 	if err != nil {
 		return nil, err
 	}
 
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(body))
+	if status >= 400 {
+		return nil, fmt.Errorf("API error %d: %s", status, string(body))
 	}
 
 	return body, nil
@@ -312,6 +349,64 @@ func (c *Client) GetAllBalances(ctx context.Context) (map[string]*exchange.Balan
 	return balances, nil
 }
 
+// PlaceSpotOrder 현물 주문
+func (c *Client) PlaceSpotOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	params := url.Values{}
+	params.Set("symbol", req.Symbol)
+	params.Set("side", strings.ToUpper(req.Side))
+	params.Set("quantity", strconv.FormatFloat(req.Amount, 'f', -1, 64))
+
+	if req.OrderType == exchange.OrderTypeMarket {
+		params.Set("type", "MARKET")
+	} else {
+		params.Set("type", "LIMIT")
+		params.Set("price", strconv.FormatFloat(req.Price, 'f', -1, 64))
+		switch req.TimeInForce {
+		case "", exchange.TimeInForceGTC:
+			params.Set("timeInForce", "GTC")
+		case exchange.TimeInForceIOC:
+			params.Set("timeInForce", "IOC")
+		case exchange.TimeInForceFOK:
+			params.Set("timeInForce", "FOK")
+		default:
+			return &exchange.OrderResult{Success: false, Message: fmt.Sprintf("unsupported TimeInForce: %s", req.TimeInForce)}, fmt.Errorf("unsupported TimeInForce: %s", req.TimeInForce)
+		}
+	}
+
+	data, err := c.signedRequest(SpotBaseURL, "POST", "/api/v3/order", params)
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	var result struct {
+		OrderID     int64  `json:"orderId"`
+		Symbol      string `json:"symbol"`
+		Side        string `json:"side"`
+		OrigQty     string `json:"origQty"`
+		ExecutedQty string `json:"executedQty"`
+		Price       string `json:"price"`
+		Status      string `json:"status"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	amount, _ := strconv.ParseFloat(result.OrigQty, 64)
+	filled, _ := strconv.ParseFloat(result.ExecutedQty, 64)
+	orderPrice, _ := strconv.ParseFloat(result.Price, 64)
+
+	return &exchange.OrderResult{
+		Success: true,
+		OrderID: strconv.FormatInt(result.OrderID, 10),
+		Symbol:  result.Symbol,
+		Side:    strings.ToLower(result.Side),
+		Amount:  amount,
+		Price:   orderPrice,
+		Filled:  filled,
+		Status:  result.Status,
+	}, nil
+}
+
 // ========== 선물 API ==========
 
 // GetFuturesTicker 선물 티커 조회
@@ -422,6 +517,83 @@ func (c *Client) GetFuturesBalance(ctx context.Context) (*exchange.Balance, erro
 	return &exchange.Balance{Currency: "USDT"}, nil
 }
 
+// PlaceFuturesOrder 선물 주문
+func (c *Client) PlaceFuturesOrder(ctx context.Context, req *exchange.OrderRequest) (*exchange.OrderResult, error) {
+	params := url.Values{}
+	params.Set("symbol", req.Symbol)
+	params.Set("side", strings.ToUpper(req.Side))
+
+	params.Set("positionSide", "BOTH") // one-way mode 강제
+	if req.OrderType == exchange.OrderTypeMarket {
+		params.Set("type", "MARKET")
+	} else {
+		params.Set("type", "LIMIT")
+		params.Set("price", strconv.FormatFloat(req.Price, 'f', -1, 64))
+		switch req.TimeInForce {
+		case "", exchange.TimeInForceGTC:
+			params.Set("timeInForce", "GTC")
+		case exchange.TimeInForceIOC:
+			params.Set("timeInForce", "IOC")
+		case exchange.TimeInForceFOK:
+			params.Set("timeInForce", "FOK")
+		default:
+			return &exchange.OrderResult{Success: false, Message: fmt.Sprintf("unsupported TimeInForce: %s", req.TimeInForce)}, fmt.Errorf("unsupported TimeInForce: %s", req.TimeInForce)
+		}
+	}
+
+	params.Set("quantity", strconv.FormatFloat(req.Amount, 'f', -1, 64))
+	if req.ReduceOnly {
+		params.Set("reduceOnly", "true")
+	}
+	// 기본 ACK 는 체결 전 NEW/executedQty 0 을 돌려준다. RESULT: MARKET 은 FILLED, IOC/FOK LIMIT 은 FILLED/EXPIRED 최종 결과.
+	params.Set("newOrderRespType", "RESULT")
+
+	data, err := c.signedRequest(FuturesBaseURL, "POST", "/fapi/v1/order", params)
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	var result struct {
+		OrderID     int64  `json:"orderId"`
+		Symbol      string `json:"symbol"`
+		Side        string `json:"side"`
+		OrigQty     string `json:"origQty"`
+		ExecutedQty string `json:"executedQty"`
+		Price       string `json:"price"`
+		Status      string `json:"status"`
+		AvgPrice    string `json:"avgPrice"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
+	amount, _ := strconv.ParseFloat(result.OrigQty, 64)
+	filled, _ := strconv.ParseFloat(result.ExecutedQty, 64)
+	orderPrice, _ := strconv.ParseFloat(result.Price, 64)
+	avgPrice, _ := strconv.ParseFloat(result.AvgPrice, 64)
+	orderID := strconv.FormatInt(result.OrderID, 10)
+
+	switch result.Status {
+	case "FILLED", "EXPIRED", "CANCELED", "REJECTED", "EXPIRED_IN_MATCH":
+	default:
+		// RESULT 인데 종료 상태가 아님 (NEW / PARTIALLY_FILLED 등) — 체결량을 확정할 수 없다.
+		err := fmt.Errorf("binance futures %s orderId=%s status=%s executedQty=%s: %w", result.Symbol, orderID, result.Status, result.ExecutedQty, exchange.ErrOrderOutcomeUnknown)
+		return &exchange.OrderResult{Success: false, OrderID: orderID, Symbol: result.Symbol, Status: result.Status, Message: err.Error()}, err
+	}
+
+	return &exchange.OrderResult{
+		Success:  true,
+		OrderID:  orderID,
+		Symbol:   result.Symbol,
+		Side:     strings.ToLower(result.Side),
+		Amount:   amount,
+		Price:    orderPrice,
+		Filled:   filled,
+		AvgPrice: avgPrice,
+		Status:   result.Status,
+	}, nil
+}
+
 // GetPosition 선물 포지션 조회
 func (c *Client) GetPosition(ctx context.Context, symbol string) (*exchange.Position, error) {
 	params := url.Values{}
@@ -449,6 +621,9 @@ func (c *Client) GetPosition(ctx context.Context, symbol string) (*exchange.Posi
 	for _, p := range result {
 		if p.Symbol != symbol {
 			continue
+		}
+		if p.PositionSide != "BOTH" {
+			return nil, fmt.Errorf("Binance account in HEDGE mode (positionSide=%s); only one-way mode supported", p.PositionSide)
 		}
 		size, _ := strconv.ParseFloat(p.PositionAmt, 64)
 		entryPrice, _ := strconv.ParseFloat(p.EntryPrice, 64)
@@ -501,6 +676,7 @@ func (c *Client) GetAllPositions(ctx context.Context) ([]*exchange.Position, err
 		LiquidationPrice json.RawMessage `json:"liquidationPrice"`
 		UnRealizedProfit string          `json:"unRealizedProfit"`
 		Leverage         string          `json:"leverage"`
+		PositionSide     string          `json:"positionSide"`
 	}
 	if err := json.Unmarshal(data, &result); err != nil {
 		return nil, err
@@ -508,6 +684,9 @@ func (c *Client) GetAllPositions(ctx context.Context) ([]*exchange.Position, err
 
 	var positions []*exchange.Position
 	for _, p := range result {
+		if p.PositionSide != "BOTH" {
+			return nil, fmt.Errorf("Binance account in HEDGE mode (positionSide=%s); only one-way mode supported", p.PositionSide)
+		}
 		size, _ := strconv.ParseFloat(p.PositionAmt, 64)
 		if size == 0 {
 			continue
@@ -737,18 +916,12 @@ func (c *Client) StartUserDataStream(ctx context.Context) (string, error) {
 	}
 	req.Header.Set("X-MBX-APIKEY", c.apiKey)
 
-	resp, err := c.client.Do(req)
+	status, body, err := c.send(req)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("StartUserDataStream API error %d: %s", resp.StatusCode, string(body))
+	if status >= 400 {
+		return "", fmt.Errorf("StartUserDataStream API error %d: %s", status, string(body))
 	}
 
 	var result struct {
@@ -771,20 +944,35 @@ func (c *Client) KeepAliveUserDataStream(ctx context.Context) error {
 	}
 	req.Header.Set("X-MBX-APIKEY", c.apiKey)
 
-	resp, err := c.client.Do(req)
+	status, body, err := c.send(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("KeepAliveUserDataStream API error %d: %s", resp.StatusCode, string(body))
+	if status >= 400 {
+		return fmt.Errorf("KeepAliveUserDataStream API error %d: %s", status, string(body))
 	}
 	return nil
+}
+
+// GetFundingRate 선물 심볼의 현재 펀딩비 조회 (% 단위)
+// GET /fapi/v1/premiumIndex?symbol=BTCUSDT → lastFundingRate
+func (c *Client) GetFundingRate(ctx context.Context, symbol string) (float64, error) {
+	data, err := c.publicRequest(FuturesBaseURL, "/fapi/v1/premiumIndex?symbol="+symbol)
+	if err != nil {
+		return 0, err
+	}
+
+	var result struct {
+		Symbol          string `json:"symbol"`
+		LastFundingRate string `json:"lastFundingRate"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return 0, err
+	}
+
+	rate, _ := strconv.ParseFloat(result.LastFundingRate, 64)
+	// Binance 반환값은 소수 (e.g. 0.0001), % 단위로 변환
+	return rate * 100, nil
 }
 
 // GetFundingBalance Funding 잔고 조회
