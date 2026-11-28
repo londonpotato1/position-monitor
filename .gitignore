@@ -12,6 +12,7 @@ frontend/package.json.md5
 .env.*
 !.env.example
 config.yaml
+config.yaml.tmp
 
 # Data files
 data/

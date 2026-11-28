@@ -7,6 +7,7 @@
 > ⚠️ **This app is no longer read-only.** Unlike earlier versions it contains **code that places real orders** (manual close, gradual close, auto-close rules).
 > - For monitoring only, **read-only API keys** are still enough. With read-only keys the close buttons and auto rules are rejected by the exchange and no order goes through (Hyperliquid / Lighter have no read-only keys — see [API keys](#api-keys)).
 > - To use the close features you need **keys with trade permission**. With trade-enabled keys, pressing a close button or an auto rule meeting its condition **sends real market/limit orders.** No feature needs withdrawal permission — **never enable it.**
+> - **A new auto-close rule is enabled the moment you save it** (default action: close + alert). When its condition is met it sends a full close order with no confirmation dialog — while trying things out, save rules disabled or with the alert-only action.
 
 A desktop app (Wails + React) that connects to 12 crypto exchanges with your API keys and provides:
 

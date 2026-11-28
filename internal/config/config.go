@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -232,7 +234,7 @@ func LoadConfig(path string) (*Config, error) {
 
 	if err := v.ReadInConfig(); err != nil {
 		// 파일이 없으면 기본값 사용
-		if _, ok := err.(viper.ConfigFileNotFoundError); ok {
+		if _, ok := err.(viper.ConfigFileNotFoundError); ok || errors.Is(err, fs.ErrNotExist) { // SetConfigFile 로 지정한 파일이 없으면 PathError 로 온다
 			return DefaultConfig(), nil
 		}
 		return nil, fmt.Errorf("설정 파일 읽기 실패: %w", err)
