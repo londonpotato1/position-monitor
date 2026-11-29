@@ -17,10 +17,10 @@ export const ALERT_ERROR_STYLE = {
   borderLeft: '1px solid #30363d', borderRight: '1px solid #30363d', borderBottom: '1px solid #6b1f1f',
 }
 
-type SortKey = 'coin' | 'spotExchange' | 'size' | 'futuresExchange' | 'direction' | 'matchedSize' | 'pnl'
+type SortKey = 'coin' | 'spotExchange' | 'size' | 'futuresExchange' | 'direction' | 'matchedSize' | 'pnl' | 'notional'
 type SortDir = 'asc' | 'desc'
 
-function getSortValue(p: HedgedPositionPair, key: SortKey): string | number {
+function getSortValue(p: HedgedPositionPair, key: SortKey): string | number | null {
   switch (key) {
     case 'coin': return p.coin
     case 'spotExchange': return (p.spotLeg ?? p.longLeg)?.exchange ?? ''
@@ -29,6 +29,7 @@ function getSortValue(p: HedgedPositionPair, key: SortKey): string | number {
     case 'direction': return p.direction
     case 'matchedSize': return p.matchedSize
     case 'pnl': return p.futuresPnl ?? 0
+    case 'notional': return positionNotional(p.futuresLeg ?? p.shortLeg)
     default: return 0
   }
 }
@@ -51,7 +52,7 @@ export default function HedgePairTable({ pairs }: Props) {
       setSortDir(sortDir === 'asc' ? 'desc' : 'asc')
     } else {
       setSortKey(key)
-      setSortDir(key === 'pnl' || key === 'matchedSize' || key === 'size' ? 'desc' : 'asc')
+      setSortDir(key === 'pnl' || key === 'matchedSize' || key === 'size' || key === 'notional' ? 'desc' : 'asc')
     }
   }
 
@@ -65,6 +66,8 @@ export default function HedgePairTable({ pairs }: Props) {
   const filtered = [...afterSmall].sort((a, b) => {
     const va = getSortValue(a, sortKey)
     const vb = getSortValue(b, sortKey)
+    // 규모 '—' (null) 는 방향과 무관하게 맨 뒤
+    if (va === null || vb === null) return va === vb ? a.pairId.localeCompare(b.pairId) : va === null ? 1 : -1
     const cmp = typeof va === 'string' ? va.localeCompare(vb as string) : (va as number) - (vb as number)
     const result = sortDir === 'asc' ? cmp : -cmp
     if (result !== 0) return result
@@ -224,6 +227,7 @@ export default function HedgePairTable({ pairs }: Props) {
                   ['direction', '방향', 'text-center'],
                   ['matchedSize', '매칭수량', 'text-right'],
                   ['pnl', '선물PnL', 'text-right'],
+                  ['notional', '포지션 규모 (USDT)', 'text-right'],
                 ] as [SortKey, string, string][]).map(([key, label, align]) => (
                   <React.Fragment key={key}>
                     <th
@@ -240,7 +244,6 @@ export default function HedgePairTable({ pairs }: Props) {
                     )}
                   </React.Fragment>
                 ))}
-                <th className="px-3 py-2 text-right font-medium whitespace-nowrap">포지션 규모 (USDT)</th>
                 <th className="px-3 py-2 text-right font-medium whitespace-nowrap">청산가 (USDT)</th>
                 <th className="px-3 py-2 text-center font-medium">알림</th>
                 <th className="px-3 py-2 text-right font-medium"></th>

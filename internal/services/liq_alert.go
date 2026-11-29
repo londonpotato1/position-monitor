@@ -5,7 +5,7 @@
 // 평가 1회의 항목은 한 메시지로 묶는다 (Telegram 4096자 초과 시 항목 경계에서 분할).
 // 긴급 항목(청산 ≤15% 단계·도달/초과, 상승 알림)이 든 메시지는 같은 내용을 1초 간격 10회 보낸다 (상태 메시지만이면 1회).
 // 발송 상태(단계/반복 시각/상승 레벨/감시 불가·복구/시작 메시지)는 전송 성공 후에만 기록한다 (반복 전송은 첫 성공 시 1회 기록).
-// 영속(SQLite): 토글 + 마지막 발송 상승 레벨. 단계·타이머는 메모리 전용 (재시작 시 현재 단계 1회 재알림).
+// 영속(SQLite): 토글 + 마지막 발송 상승 레벨 + 자동 ON/수동 OFF 막음. 단계·타이머는 메모리 전용 (재시작 시 현재 단계 1회 재알림).
 package services
 
 import (
@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -46,6 +47,18 @@ var riseLevels = []float64{20, 30, 40} // PD-3
 // 토글 가능한 선물 거래소 (PD-5). KuCoin/MEXC/HTX/Lighter 는 mark 신뢰 불가로 미지원.
 var liqAlertExchanges = []string{"binance", "bybit", "okx", "gate", "bitget", "hyperliquid"}
 
+// 포지션 규모로 알림 자동 ON/OFF 하는 키: 수량이 코인 개수인 USDT 무기한 (프론트 positionDisplay.ts positionNotional 과 같은 규칙).
+var (
+	liqAutoExchanges = []string{"binance", "bybit", "bitget"}
+	liqAutoSymbol    = regexp.MustCompile(`^[A-Z0-9]+USDT$`)
+)
+
+const (
+	liqAutoNotional = 3000.0 // 포지션 규모 (USDT) 이 값 초과면 알림 자동 ON, mark·진입가 기준 모두 미만이면 자동 OFF
+	liqAutoOn       = 1      // liq_alert_keys.auto: 자동 ON 으로 켜짐 (0 = 없음)
+	liqAutoBlocked  = 2      // liq_alert_keys.auto: 수동 OFF → 포지션이 없어질 때까지 자동 ON 안 함
+)
+
 const (
 	liqTierExitPct    = 2.0 // PD-2: 단계 t 이탈은 distance > t + 2%p
 	riseRearmPct      = 5.0 // PD-3: 레벨 재무장은 rise < level − 5%p
@@ -72,6 +85,7 @@ CREATE TABLE IF NOT EXISTS liq_alert_keys (
     symbol     TEXT    NOT NULL,
     enabled    INTEGER NOT NULL DEFAULT 0,
     rise_level REAL    NOT NULL DEFAULT 0,
+    auto       INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (exchange, symbol)
 );`
 
@@ -154,7 +168,9 @@ type LiqAlertService struct {
 
 	mu        sync.Mutex
 	on        map[liqKey]bool
-	rise      map[liqKey]float64 // 마지막 발송 상승 레벨 (0 = 없음)
+	rise      map[liqKey]float64   // 마지막 발송 상승 레벨 (0 = 없음)
+	auto      map[liqKey]int       // liqAutoOn / liqAutoBlocked (없음 = 0)
+	blockGone map[liqKey]time.Time // 막힌 키의 첫 빈 스냅샷 시각 (메모리 전용)
 	state     map[liqKey]*liqState
 	startSent bool
 	retryAt   time.Time // Telegram 429 retry_after deadline
@@ -190,6 +206,8 @@ func NewLiqAlertService(dbPath string, posCache *PositionCache, exchangeMgr *Exc
 		burstGap:       time.Second, // Telegram Bots FAQ: 한 채팅에 초당 1건 넘게 보내지 말 것
 		on:             make(map[liqKey]bool),
 		rise:           make(map[liqKey]float64),
+		auto:           make(map[liqKey]int),
+		blockGone:      make(map[liqKey]time.Time),
 		state:          make(map[liqKey]*liqState),
 		forcedLast:     make(map[[3]string]time.Time),
 		voice:          make(chan []voiceItem, 256),
@@ -216,7 +234,16 @@ func (s *LiqAlertService) load() error {
 	if _, err := s.db.Exec(liqAlertSchema); err != nil {
 		return fmt.Errorf("liq alert schema init: %w", err)
 	}
-	rows, err := s.db.Query(`SELECT exchange, symbol, enabled, rise_level FROM liq_alert_keys`)
+	var hasAuto bool // auto 열 이전 DB → 열 추가 (기존 행은 0: 자동 ON 대상)
+	if err := s.db.QueryRow(`SELECT COUNT(*) > 0 FROM pragma_table_info('liq_alert_keys') WHERE name = 'auto'`).Scan(&hasAuto); err != nil {
+		return fmt.Errorf("liq alert schema check: %w", err)
+	}
+	if !hasAuto {
+		if _, err := s.db.Exec(`ALTER TABLE liq_alert_keys ADD COLUMN auto INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("liq alert schema migrate: %w", err)
+		}
+	}
+	rows, err := s.db.Query(`SELECT exchange, symbol, enabled, rise_level, auto FROM liq_alert_keys`)
 	if err != nil {
 		return fmt.Errorf("liq alert load: %w", err)
 	}
@@ -225,11 +252,15 @@ func (s *LiqAlertService) load() error {
 		var k liqKey
 		var enabled bool
 		var rise float64
-		if err := rows.Scan(&k.exchange, &k.symbol, &enabled, &rise); err != nil {
+		var auto int
+		if err := rows.Scan(&k.exchange, &k.symbol, &enabled, &rise, &auto); err != nil {
 			return fmt.Errorf("liq alert load: %w", err)
 		}
 		if enabled {
 			s.on[k] = true
+		}
+		if auto != 0 {
+			s.auto[k] = auto
 		}
 		s.rise[k] = rise
 	}
@@ -242,20 +273,33 @@ func (s *LiqAlertService) Close() error {
 }
 
 // SetEnabled 키 토글을 저장한다. 미지원 거래소/빈 심볼/저장 실패는 error (메모리 불변).
+// 수동 ON 은 자동 OFF 대상에서 빠지고, 수동 OFF 는 포지션이 없어질 때까지 자동 ON 을 막는다.
 func (s *LiqAlertService) SetEnabled(exchange, symbol string, enabled bool) error {
 	if !slices.Contains(liqAlertExchanges, exchange) || symbol == "" {
 		return fmt.Errorf("알림 미지원: %q %q", exchange, symbol)
 	}
+	auto := liqAutoBlocked
+	if enabled {
+		auto = 0
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.db.Exec(`INSERT INTO liq_alert_keys (exchange, symbol, enabled) VALUES (?, ?, ?)
-		ON CONFLICT(exchange, symbol) DO UPDATE SET enabled = excluded.enabled`, exchange, symbol, boolToInt(enabled)); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO liq_alert_keys (exchange, symbol, enabled, auto) VALUES (?, ?, ?, ?)
+		ON CONFLICT(exchange, symbol) DO UPDATE SET enabled = excluded.enabled, auto = excluded.auto`, exchange, symbol, boolToInt(enabled), auto); err != nil {
 		return fmt.Errorf("알림 토글 저장 실패: %w", err)
 	}
 	k := liqKey{exchange, symbol}
+	// 빈 스냅샷 세기는 처음부터: ON 키는 세지 않아 기록이 남을 수 있다. ON 에서 벗어나는 길은 여기 (수동 OFF) 와
+	// 자동 OFF 뿐인데, 자동 OFF 는 포지션이 있는 평가에서만 일어나 같은 평가의 gone 이 기록을 지운다.
+	delete(s.blockGone, k)
 	if enabled {
+		if !s.on[k] {
+			delete(s.state, k) // 자동 OFF 가 남긴 상태도 버린다 → 현재 단계를 즉시 알림
+		}
 		s.on[k] = true
+		delete(s.auto, k)
 	} else {
+		s.auto[k] = liqAutoBlocked
 		delete(s.on, k)
 		delete(s.state, k) // 다시 ON 하면 현재 단계를 즉시 알림
 	}
@@ -405,11 +449,7 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 		}})
 	}
 	s.forcedMu.Unlock()
-	if len(s.on) == 0 && len(items) == 0 {
-		s.mu.Unlock()
-		return
-	}
-	snap, refreshed := s.snapshot()
+	snap, refreshed := s.snapshot() // ON 키가 없어도 읽는다 (자동 ON)
 	stale := now.Sub(refreshed) > liqStaleAfter
 	targets := make(map[liqKey]liqTarget)
 	// 안전망: 키별 선물 leg 수량 합 (MatchedSize·sf 현물 leg 제외) 과 처음 본 leg (이름 녹음용)
@@ -454,6 +494,87 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 	for _, f := range snap.FailedExchanges {
 		futFailed[f.Exchange] = futFailed[f.Exchange] || f.Scope == "futures"
 		spotFailed = spotFailed || f.Scope == "spot"
+	}
+
+	// 자동 ON/OFF (바이낸스·바이빗·비트겟 USDT 무기한): 새 스냅샷·거래소 정상일 때만. 이번 평가에서 바로 판정되게 onKeys 전에
+	autoOK := func(k liqKey) bool {
+		return !stale && up[k.exchange] && !futFailed[k.exchange] &&
+			slices.Contains(liqAutoExchanges, k.exchange) && liqAutoSymbol.MatchString(strings.ToUpper(k.symbol))
+	}
+	for k, l := range legOf {
+		if !autoOK(k) || s.auto[k] == liqAutoBlocked || !validPrice(l.MarkPrice) || !validPrice(l.EntryPrice) {
+			continue
+		}
+		size := math.Abs(total[k])
+		markN, entryN := size*l.MarkPrice, size*l.EntryPrice
+		// ON: 알림 행 (헷지 sf 선물·미매칭 선물) 이 있는 키만. OFF: 자동으로 켠 키만, 진입가 기준도 미만일 때 (롱이 떨어져 규모가 줄어도 유지)
+		// OFF 보류: 안전망 급감 조건 (아래 키 루프와 같은 식) 이거나 [감시 불가] 후속 (복구·종료) 이 남은 평가 → 그 알림이 먼저 나간 뒤 OFF
+		on := !s.on[k] && targets[k].leg != nil && markN > liqAutoNotional
+		ks, keep := s.state[k], 1-liqNetDropPct/100
+		off := s.on[k] && s.auto[k] == liqAutoOn && size > 0 && markN < liqAutoNotional && entryN < liqAutoNotional &&
+			(ks == nil || (!ks.downSent && size > keep*ks.size && size > keep*ks.vSize))
+		if !on && !off {
+			continue
+		}
+		auto := 0
+		if on {
+			auto = liqAutoOn
+		}
+		if _, err := s.db.Exec(`INSERT INTO liq_alert_keys (exchange, symbol, enabled, auto) VALUES (?, ?, ?, ?)
+			ON CONFLICT(exchange, symbol) DO UPDATE SET enabled = excluded.enabled, auto = excluded.auto`, k.exchange, k.symbol, boolToInt(on), auto); err != nil {
+			s.logger.Error().Err(err).Str("exchange", k.exchange).Str("symbol", k.symbol).Bool("on", on).Msg("알림 자동 변경 저장 실패 — 다음 평가에서 재시도")
+			continue
+		}
+		if on {
+			s.on[k], s.auto[k] = true, liqAutoOn
+		} else {
+			delete(s.on, k)
+			delete(s.auto, k)
+			if ks != nil { // 단계·음성·상승 상태는 남긴다 (3000 근처를 오가도 다시 켤 때 현재 단계를 또 알리지 않음). 안전망 기준·감시 불가는 새로 시작
+				*ks = liqState{tier: ks.tier, since: ks.since, beyond: ks.beyond, watch: ks.watch,
+					vTier: ks.vTier, vSince: ks.vSince, vBeyond: ks.vBeyond, vRise: ks.vRise}
+			}
+		}
+		s.logger.Info().Str("exchange", k.exchange).Str("symbol", k.symbol).Bool("on", on).Float64("markNotional", markN).Float64("entryNotional", entryN).Msg("알림 자동 변경 (포지션 규모)")
+	}
+	// 포지션 없음 확인: 새 정상 스냅샷 2번 연속 선물 포지션 없음 (사라짐 goneTicks 와 같은 규칙). 같은 스냅샷은 두 번 세지 않는다.
+	// 아래 두 루프는 같은 키를 다루지 않는다: 상태가 남은 OFF 키는 자동 OFF (auto 0) 뿐이고, 막힌 키는 수동 OFF 가 상태를 지웠다.
+	gone := func(k liqKey) bool {
+		if !autoOK(k) {
+			return false
+		}
+		switch at, seen := s.blockGone[k]; {
+		case total[k] != 0:
+			delete(s.blockGone, k)
+		case !seen:
+			s.blockGone[k] = refreshed // 첫 빈 스냅샷
+		case refreshed.After(at):
+			return true
+		}
+		return false
+	}
+	for k := range s.state { // 자동 OFF 키의 남긴 단계 상태: 포지션이 없어지면 버린다 → 같은 심볼 새 포지션은 단계를 처음부터 알림
+		if !s.on[k] && gone(k) {
+			delete(s.state, k)
+			delete(s.blockGone, k)
+			s.logger.Info().Str("exchange", k.exchange).Str("symbol", k.symbol).Msg("자동 OFF 키 단계 상태 정리 (포지션 없음)")
+		}
+	}
+	for k, a := range s.auto { // 수동 OFF 막음 해제 → 다음 새 포지션은 다시 자동 ON
+		if a != liqAutoBlocked || !gone(k) {
+			continue
+		}
+		if _, err := s.db.Exec(`UPDATE liq_alert_keys SET auto = 0 WHERE exchange = ? AND symbol = ?`, k.exchange, k.symbol); err != nil {
+			s.logger.Error().Err(err).Str("exchange", k.exchange).Str("symbol", k.symbol).Msg("자동 ON 막음 해제 저장 실패 — 다음 평가에서 재시도")
+			continue
+		}
+		delete(s.auto, k)
+		delete(s.blockGone, k)
+		s.logger.Info().Str("exchange", k.exchange).Str("symbol", k.symbol).Msg("자동 ON 막음 해제 (포지션 없음)")
+	}
+	if len(s.on) == 0 && len(items) == 0 {
+		s.mu.Unlock()
+		return
 	}
 
 	var voice []voiceItem

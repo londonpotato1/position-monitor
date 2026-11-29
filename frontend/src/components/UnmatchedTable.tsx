@@ -9,21 +9,22 @@ import { getExchangeColor } from './ExchangeBadge'
 import { ALERT_ERROR_STYLE } from './HedgePairTable'
 import PnLDisplay from './PnLDisplay'
 import CloseModal from './CloseModal'
-import { formatQty } from './positionDisplay'
+import { formatQty, formatNotional, positionNotional } from './positionDisplay'
 import { GetExchangeStatuses } from '../../wailsjs/go/main/App'
 
 const SMALL_THRESHOLD = 1.0
 
-type USortKey = 'exchange' | 'marketType' | 'symbol' | 'side' | 'size' | 'pnl'
+type USortKey = 'exchange' | 'marketType' | 'symbol' | 'side' | 'size' | 'notional' | 'pnl'
 type USortDir = 'asc' | 'desc'
 
-function getUSortValue(u: HedgedPositionLeg, key: USortKey): string | number {
+function getUSortValue(u: HedgedPositionLeg, key: USortKey): string | number | null {
   switch (key) {
     case 'exchange': return u.exchange
     case 'marketType': return u.marketType
     case 'symbol': return u.symbol
     case 'side': return u.side
     case 'size': return u.size
+    case 'notional': return u.marketType === 'futures' ? positionNotional(u) : null
     case 'pnl': return u.pnl ?? 0
     default: return 0
   }
@@ -78,7 +79,7 @@ export default function UnmatchedTable({ unmatched }: Props) {
       setUSortDir(uSortDir === 'asc' ? 'desc' : 'asc')
     } else {
       setUSortKey(key)
-      setUSortDir(key === 'pnl' || key === 'size' ? 'desc' : 'asc')
+      setUSortDir(key === 'pnl' || key === 'size' || key === 'notional' ? 'desc' : 'asc')
     }
   }
 
@@ -88,12 +89,14 @@ export default function UnmatchedTable({ unmatched }: Props) {
   const sorted = [...unmatched].sort((a, b) => {
     const va = getUSortValue(a, uSortKey)
     const vb = getUSortValue(b, uSortKey)
-    const cmp = typeof va === 'string' ? va.localeCompare(vb as string) : (va as number) - (vb as number)
-    const result = uSortDir === 'asc' ? cmp : -cmp
-    if (result !== 0) return result
     // tiebreaker: exchange + symbol 고정
     const ta = `${a.exchange}_${a.symbol}`
     const tb = `${b.exchange}_${b.symbol}`
+    // 규모 '—' (null) 는 방향과 무관하게 맨 뒤
+    if (va === null || vb === null) return va === vb ? ta.localeCompare(tb) : va === null ? 1 : -1
+    const cmp = typeof va === 'string' ? va.localeCompare(vb as string) : (va as number) - (vb as number)
+    const result = uSortDir === 'asc' ? cmp : -cmp
+    if (result !== 0) return result
     return ta.localeCompare(tb)
   })
 
@@ -239,6 +242,7 @@ export default function UnmatchedTable({ unmatched }: Props) {
                   ['symbol', '심볼', 'text-left'],
                   ['side', '방향', 'text-center'],
                   ['size', '수량', 'text-right'],
+                  ['notional', '포지션 규모 (USDT)', 'text-right'],
                   ['pnl', 'PnL', 'text-right'],
                 ] as [USortKey, string, string][]).map(([key, label, align]) => (
                   <th
@@ -306,6 +310,9 @@ export default function UnmatchedTable({ unmatched }: Props) {
                         </div>
                       )}
                     </td>
+                    <td className="px-3 py-2 text-right font-mono whitespace-nowrap" style={{ color: '#adbac7' }}>
+                      {formatNotional(u.marketType === 'futures' ? positionNotional(u) : null)}
+                    </td>
                     <td className="px-3 py-2 text-right">
                       {hasPnl ? <PnLDisplay value={u.pnl} /> : <span style={{ color: '#484f58' }}>-</span>}
                     </td>
@@ -345,7 +352,7 @@ export default function UnmatchedTable({ unmatched }: Props) {
               })}
               {filtered.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="px-3 py-4 text-center" style={{ color: '#768390' }}>
+                  <td colSpan={9} className="px-3 py-4 text-center" style={{ color: '#768390' }}>
                     표시할 항목이 없습니다
                   </td>
                 </tr>
