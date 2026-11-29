@@ -187,7 +187,8 @@ ON 된 행이 있는데 전송할 수 없으면 (스위치 OFF / 키 누락) 헷
 
 청산 알림을 켠 포지션이 청산가에 가까워지거나 ADL·강제 청산이 발생하면 이 맥에서 소리로도 알립니다 (`/usr/bin/afplay`).
 
-- **본인이 직접 녹음한 wav 파일** 이 `~/voice-alert/clips_liq/` 에 있어야 합니다 (이 저장소에는 녹음 파일이 없음). 파일 이름 규칙은 [`internal/services/liq_voice.go`](internal/services/liq_voice.go) 참조
+- 녹음 wav 파일이 `~/voice-alert/clips_liq/` 에 있어야 합니다. [Releases 의 녹음 묶음](https://github.com/londonpotato1/position-monitor/releases/tag/voice-clips-20261129) 을 내려받아 `unzip clips_liq_20261129.zip -d ~/voice-alert` 로 풀면 됩니다 (한국어 합성 음성, 내려받기 약 130MB)
+- 직접 녹음한 파일로 바꿔도 됩니다. 파일 이름 규칙은 [`internal/services/liq_voice.go`](internal/services/liq_voice.go) 참조
 - 녹음 파일이 없으면 음성은 조용히 건너뜁니다 (로그에 경고만). 텔레그램 알림에는 영향 없음
 - 청산가 근접 음성은 텔레그램 알림이 전송 가능한 상태 (스위치 ON + 키 있음) 일 때만 동작
 - 설정 탭에서 끄고 켤 수 있음 (기본 켜짐, `data/voice_alert.json` 에 저장)

@@ -168,7 +168,8 @@ If a row is ON but alerts cannot be delivered (switch off / missing keys), the h
 
 When an alerted position gets close to liquidation, or an ADL / forced liquidation happens, the app also plays sounds on this Mac (`/usr/bin/afplay`).
 
-- You need **your own recorded wav clips** in `~/voice-alert/clips_liq/` (this repository ships no recordings). See [`internal/services/liq_voice.go`](internal/services/liq_voice.go) for the file naming
+- The wav clips must be in `~/voice-alert/clips_liq/`. Download the [clip pack from Releases](https://github.com/londonpotato1/position-monitor/releases/tag/voice-clips-20261129) and run `unzip clips_liq_20261129.zip -d ~/voice-alert` (synthetic Korean speech, about 130MB download)
+- You can replace them with your own recordings. See [`internal/services/liq_voice.go`](internal/services/liq_voice.go) for the file naming
 - Without the clips the voice part is silently skipped (a warning in the log only); Telegram alerts are unaffected
 - Liquidation-proximity voice only runs while Telegram alerts are deliverable (switch on + keys present)
 - Toggle in Settings (on by default, saved to `data/voice_alert.json`)
