@@ -110,6 +110,10 @@ type liqState struct {
 	// 안전망 (선물 총수량 사라짐·급감) — 행 없음·감시 종료 초기화에도 남긴다. size·vSize 0 = 기준 없음
 	size       float64   // 텔레그램 기준 — 전송 성공 commit 에서만 진행
 	vSize      float64   // 음성 기준 — 바로 진행
+	vSpot      float64   // 짝 현물 거래소들의 그 코인 현물 합 기준 (0 = sf 짝 없음·현물 조회 실패) — 현물 먼저 판 직후 선물 감소를 짝으로 보게 최대 2분 유지
+	vSpotEx    string    // vSpot 때 짝 현물 거래소 목록 (정렬, 쉼표) — 바뀌면 짝으로 보지 않는다
+	vSpotAt    time.Time // vSpot 을 잡은 (또는 같은 값을 다시 본) 스냅샷 시각
+	vCutAt     time.Time // 마지막 급감 음성 시각 (10분에 1번)
 	side, coin string    // 이름 녹음 (마지막으로 본 leg)
 	goneTicks  int       // 총수량 0 을 본 새 스냅샷 수
 	goneAt     time.Time // 마지막으로 센 스냅샷 시각 (같은 스냅샷은 두 번 세지 않는다)
@@ -454,6 +458,8 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 	targets := make(map[liqKey]liqTarget)
 	// 안전망: 키별 선물 leg 수량 합 (MatchedSize·sf 현물 leg 제외) 과 처음 본 leg (이름 녹음용)
 	total, legOf := map[liqKey]float64{}, map[liqKey]*HedgedPositionLeg{}
+	// 급감 음성의 현물 짝: 키별 첫 sf 행·짝 현물 거래소들, 현물 거래소·코인별 현물 합 (sf 현물 leg + 미매칭 현물, 현물 단위)
+	sfOf, spotExOf, held := map[liqKey]*HedgedPositionPair{}, map[liqKey][]string{}, map[[2]string]float64{}
 	count := func(l *HedgedPositionLeg) {
 		k := liqKey{l.Exchange, l.Symbol}
 		total[k] += l.Size
@@ -468,6 +474,13 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 			k := liqKey{p.FuturesLeg.Exchange, p.FuturesLeg.Symbol}
 			if targets[k].leg == nil {
 				targets[k] = liqTarget{p.Coin, p.FuturesLeg} // 같은 키 여러 행 → 1건
+				sfOf[k] = p
+			}
+			if p.SpotLeg != nil {
+				held[[2]string{p.SpotLeg.Exchange, strings.ToUpper(p.Coin)}] += p.SpotLeg.Size
+				if !slices.Contains(spotExOf[k], p.SpotLeg.Exchange) {
+					spotExOf[k] = append(spotExOf[k], p.SpotLeg.Exchange)
+				}
 			}
 		case p.PairType == "futures_futures": // SpotLeg·FuturesLeg 는 LongLeg·ShortLeg 와 같은 leg (position_cache.go) → 한 번씩만
 			for _, l := range []*HedgedPositionLeg{p.LongLeg, p.ShortLeg} {
@@ -488,6 +501,8 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 				}
 				targets[k] = liqTarget{name, u}
 			}
+		} else if u.MarketType == "spot" {
+			held[[2]string{u.Exchange, strings.ToUpper(u.Symbol)}] += u.Size
 		}
 	}
 	futFailed, spotFailed := map[string]bool{}, false
@@ -601,7 +616,8 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 			s.setWatch(k, ks, liqWatchGone) // 진짜 사라짐: 메모리 상태 정리 (안전망 기준만 남김), 토글 유지
 			reset := func() {
 				*ks = liqState{tier: -1, watch: liqWatchGone, vTier: -1, vRise: s.rise[k],
-					size: ks.size, vSize: ks.vSize, side: ks.side, coin: ks.coin, goneTicks: ks.goneTicks, goneAt: ks.goneAt, goneSpoken: ks.goneSpoken}
+					size: ks.size, vSize: ks.vSize, vSpot: ks.vSpot, vSpotEx: ks.vSpotEx, vSpotAt: ks.vSpotAt, vCutAt: ks.vCutAt,
+					side: ks.side, coin: ks.coin, goneTicks: ks.goneTicks, goneAt: ks.goneAt, goneSpoken: ks.goneSpoken}
 			}
 			if ks.downSent { // D9: 감시 불가를 보냈으면 종료 1건 발송 후 정리
 				items = append(items, liqItem{fmt.Sprintf("[감시 종료 (포지션 없음)] %s %s", k.exchange, k.symbol), false, reset})
@@ -637,21 +653,56 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 			}
 			s.forcedMu.Unlock()
 		}
+		spot, ex, factor := 0.0, "", 1.0 // 이 키 짝 현물 거래소들의 지금 그 코인 현물 합 (짝 없음·현물 조회 실패 = 0, 목록 "")
+		if p := sfOf[k]; p != nil && !spotFailed {
+			slices.Sort(spotExOf[k])
+			ex = strings.Join(spotExOf[k], ",")
+			for _, e := range spotExOf[k] {
+				spot += held[[2]string{e, strings.ToUpper(p.Coin)}]
+			}
+			if f := p.FuturesLeg.PriceScaleFactor; f != 0 {
+				factor = f
+			}
+		}
+		// 다음 현물 기준: 선물 기준 바뀜·처음·0·짝 거래소 바뀜·2분 지남이면 다시 잡고, 같은 값이면 시각만, 늘거나 줄면 옛 값 유지
+		nextSpot, nextEx, nextAt := ks.vSpot, ks.vSpotEx, ks.vSpotAt
+		switch {
+		case tot != ks.vSize || ks.vSpotAt.IsZero() || ks.vSpot == 0 || ex != ks.vSpotEx || refreshed.Sub(ks.vSpotAt) > 2*time.Minute:
+			nextSpot, nextEx, nextAt = spot, ex, refreshed
+		case spot == ks.vSpot:
+			nextAt = refreshed
+		}
 		switch {
 		case quiet: // 소리 없이 기준만 따라간다
 			ks.size, ks.vSize, ks.goneTicks, ks.goneAt, ks.goneSpoken = tot, tot, 0, time.Time{}, false
+			ks.vSpot, ks.vSpotEx, ks.vSpotAt = nextSpot, nextEx, nextAt
 		case vanish:
 			if !ks.goneSpoken && ks.vSize > 0 {
 				ks.goneSpoken, ks.vSize = true, 0 // 말했으면 음성 기준은 바로 0 — 텔레그램 재시도 중 더 작게 다시 열어도 "급감"으로 말하지 않는다
-				voice = append(voice, voiceItem{tone: "crit", side: ks.side, coin: ks.coin, sentence: "gone", plays: 5, lead: voiceSiren})
+				voice = append(voice, voiceItem{tone: "crit", side: ks.side, coin: ks.coin, sentence: "gone", plays: 2, lead: voiceSiren})
 			}
 			if ks.size > 0 {
 				items = append(items, liqItem{fmt.Sprintf("[포지션 사라짐] %s %s — 직전 수량 %s", k.exchange, k.symbol, fmtPrice(ks.size)), false,
 					func() { ks.size, ks.vSize, ks.goneTicks, ks.goneAt, ks.goneSpoken = 0, 0, 0, time.Time{}, false }})
 			}
 		case tot > 0:
-			if tot <= keep*ks.vSize {
-				voice = append(voice, voiceItem{tone: "crit", side: ks.side, coin: ks.coin, sentence: "cut", plays: 5, lead: voiceSiren})
+			if tot <= keep*ks.vSize { // 음성만: 현물 짝도 선물 감소의 80% 이상 같이 줄면 생략, 말하면 10분에 1번
+				skip := ""
+				switch {
+				case ex != "" && ex == ks.vSpotEx && ks.vSpot > 0 && refreshed.Sub(ks.vSpotAt) <= 2*time.Minute && ks.vSpot-spot >= 0.8*(ks.vSize-tot)*factor: // 짝 없음·현물 조회 실패·짝 거래소 바뀜 → 말한다
+					skip = "현물 짝도 같이 줄어듦"
+				case now.Sub(ks.vCutAt) < 10*time.Minute:
+					skip = "10분 안 반복"
+				default:
+					ks.vCutAt = now
+					voice = append(voice, voiceItem{tone: "crit", side: ks.side, coin: ks.coin, sentence: "cut", plays: 2, lead: voiceSiren})
+				}
+				ev := s.logger.Info().Str("exchange", k.exchange).Str("symbol", k.symbol).Float64("vSize", ks.vSize).Float64("tot", tot)
+				if skip != "" {
+					ev.Str("reason", skip).Msg("급감 음성 생략")
+				} else {
+					ev.Msg("급감 음성 넘김")
+				}
 			}
 			if before := ks.size; tot <= keep*before {
 				items = append(items, liqItem{fmt.Sprintf("[포지션 급감] %s %s — %s → %s (-%.0f%%)", k.exchange, k.symbol, fmtPrice(before), fmtPrice(tot), (before-tot)/before*100), false,
@@ -660,6 +711,7 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 				ks.size = tot // 첫 관찰·증가·작은 감소
 			}
 			ks.vSize, ks.goneTicks, ks.goneAt, ks.goneSpoken = tot, 0, time.Time{}, false
+			ks.vSpot, ks.vSpotEx, ks.vSpotAt = nextSpot, nextEx, nextAt
 		}
 		if l := legOf[k]; l != nil { // 다음 안내의 이름 — 이번 안내는 저장된 값으로 말했다
 			ks.side, ks.coin = "short", voiceCoin(k.symbol, l.TradFi)

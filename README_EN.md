@@ -143,7 +143,13 @@ In the Rules tab you set a condition (PnL %, PnL USD, funding rate, hold time, t
 
 ## Telegram liquidation alerts (optional)
 
-Each futures-short row in the hedge pairs table and each futures (short/long) row in the unmatched table has an alert ON/OFF toggle. Only rows you turn ON send alerts, to your own Telegram bot. The alerts themselves never place orders. Off by default. Alert text is in Korean.
+Each futures-short row in the hedge pairs table and each futures (short/long) row in the unmatched table has an alert ON/OFF toggle. Only rows you turn ON send alerts, to your own Telegram bot. The alerts themselves never place orders. Off by default (except auto-on below). Alert text is in Korean.
+
+- **Auto-on (3,000 USDT)**: for Binance / Bybit / Bitget USDT perpetual positions, the alert turns on automatically once the position size (quantity × mark price) exceeds 3,000 USDT — including rows you turned off by hand earlier
+- An auto-enabled alert turns off automatically when the size is below 3,000 USDT by both mark price and entry price (entry price is checked too, so a long that fell in price is not switched off while it is at risk). If a drop alert is due or a "watch unavailable" follow-up is still pending, that alert goes out first
+- If you turn an auto-enabled alert off by hand, it is not turned on again automatically. Once the position is confirmed gone (two consecutive fresh snapshots), that block is lifted and the next position on the symbol is eligible again
+- Auto on / off is logged only (no Telegram message) and only runs while Telegram alerts are deliverable (switch on + keys present)
+- Click the "포지션 규모 (USDT)" (position size) header in the hedge pairs and unmatched tables to sort by size ascending / descending (rows without a size, e.g. OKX / Gate, are blank and always last)
 
 - Supported exchanges: Binance, Bybit, OKX, Gate, Bitget, Hyperliquid
 - Distance to liquidation: 100 / 80 / 70 / 60 / 50% once on entry; while in the tier, 40% repeats every 4h, 30% every 1h, 15% every 15m, 5% every 2m. A separate alert when the estimated liquidation price is reached/exceeded
@@ -172,6 +178,7 @@ When an alerted position gets close to liquidation, or an ADL / forced liquidati
 - You can replace them with your own recordings. See [`internal/services/liq_voice.go`](internal/services/liq_voice.go) for the file naming
 - Without the clips the voice part is silently skipped (a warning in the log only); Telegram alerts are unaffected
 - Liquidation-proximity voice only runs while Telegram alerts are deliverable (switch on + keys present)
+- The position-dropped voice speaks at most once per 10 minutes per position; vanished / dropped repeat twice (ADL / forced liquidation five times). If the spot on the hedge's paired spot exchange also fell by at least 80% of the futures drop (including spot sold first and futures reduced within 2 minutes), it is treated as a normal close by another bot and the dropped voice is skipped. It still speaks if the paired spot exchanges changed or the spot fetch failed. Telegram drop alerts are sent every time regardless
 - Toggle in Settings (on by default, saved to `data/voice_alert.json`)
 - On non-macOS systems playback fails and is only logged
 

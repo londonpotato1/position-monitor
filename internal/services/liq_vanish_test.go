@@ -25,11 +25,11 @@ func ffPair(long, short *HedgedPositionLeg) HedgedPositionPair {
 }
 
 const (
-	goneVoice = "crit short BTC gone x5 Sosumi Sosumi Sosumi"
-	cutVoice  = "crit short BTC cut x5 Sosumi Sosumi Sosumi"
+	goneVoice = "crit short BTC gone x2 Sosumi Sosumi Sosumi"
+	cutVoice  = "crit short BTC cut x2 Sosumi Sosumi Sosumi"
 )
 
-// N1 (AC-4): 새 스냅샷 2번 연속 총수량 0 → 사이렌 + (이름, gone) × 5, 텔레그램 1줄 1번, 그 뒤 조용.
+// N1 (AC-4): 새 스냅샷 2번 연속 총수량 0 → 사이렌 + (이름, gone) × 2, 텔레그램 1줄 1번, 그 뒤 조용.
 func TestLiqVanishAfterTwoFreshSnapshots(t *testing.T) {
 	h := newLiqTest(t)
 	h.clipFiles("crit_short_BTC", "gone")
@@ -52,7 +52,7 @@ func TestLiqVanishAfterTwoFreshSnapshots(t *testing.T) {
 		!strings.Contains(h.last(), "[포지션 사라짐] bybit BTCUSDT — 직전 수량 10") {
 		t.Fatalf("want one single vanish line: %d %q", n, h.sent)
 	}
-	if got, want := h.plays(13), voiceSeq(testSiren, "crit_short_BTC", "gone", 5); !slices.Equal(got, want) {
+	if got, want := h.plays(7), voiceSeq(testSiren, "crit_short_BTC", "gone", 2); !slices.Equal(got, want) {
 		t.Fatalf("vanish voice:\nwant %q\ngot  %q", want, got)
 	}
 	for range 5 {
@@ -298,7 +298,7 @@ func TestLiqNetUnmatchedPartlyInFuturesPair(t *testing.T) {
 	if n := h.newSent(&seen); n != 1 || !strings.Contains(h.last(), "[포지션 급감] bybit BTCUSDT — 10 → 4 (-60%)") {
 		t.Fatalf("control drop: %d %q", n, h.sent)
 	}
-	if got := h.spoken(); got != "crit long BTC cut x5 Sosumi Sosumi Sosumi" {
+	if got := h.spoken(); got != "crit long BTC cut x2 Sosumi Sosumi Sosumi" {
 		t.Fatalf("control voice (long): %q", got)
 	}
 }
@@ -473,7 +473,7 @@ func TestLiqNetVoiceSwitchOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	vanish()
-	if got, want := h.plays(13), voiceSeq(testSiren, "crit_short_BTC", "gone", 5); !slices.Equal(got, want) {
+	if got, want := h.plays(7), voiceSeq(testSiren, "crit_short_BTC", "gone", 2); !slices.Equal(got, want) {
 		t.Fatalf("control voice:\nwant %q\ngot  %q", want, got)
 	}
 }
@@ -520,6 +520,216 @@ func TestLiqNetSendFailureRetries(t *testing.T) {
 				t.Fatalf("sent once: %q", h.sent[seen-n:])
 			}
 		})
+	}
+}
+
+// N15: 다른 봇이 미매칭 숏을 조금씩 줄임 → 급감 음성은 10분에 1번 (x2), 텔레그램 급감은 그대로 매번. 10분 뒤 새 급감은 다시 말한다.
+func TestLiqCutVoiceCooldown(t *testing.T) {
+	h := newLiqTest(t)
+	h.on("bybit", "BTCUSDT")
+	leg := umLeg("bybit", "BTCUSDT", "short", 150)
+	var seen int
+	for _, size := range []float64{1000, 790, 620, 490} {
+		leg.Size = size
+		h.snap.Unmatched = []HedgedPositionLeg{leg}
+		h.tick(5 * time.Second)
+	}
+	if got := h.spoken(); got != cutVoice {
+		t.Fatalf("one cut voice within 10 minutes: %q", got)
+	}
+	if n := h.newSent(&seen); n != 4 || !strings.Contains(h.sent[1], "1000 → 790") || !strings.Contains(h.sent[2], "790 → 620") || !strings.Contains(h.sent[3], "620 → 490") {
+		t.Fatalf("telegram drop lines unchanged: %d %q", n, h.sent)
+	}
+	h.tick(10 * time.Minute)
+	leg.Size = 390
+	h.snap.Unmatched = []HedgedPositionLeg{leg}
+	h.tick(5 * time.Second)
+	if got := h.spoken(); got != cutVoice {
+		t.Fatalf("after 10 minutes a new drop speaks again: %q", got)
+	}
+	if n := h.newSent(&seen); n != 1 || !strings.Contains(h.last(), "[포지션 급감] bybit BTCUSDT — 490 → 390") {
+		t.Fatalf("telegram: %d %q", n, h.sent)
+	}
+}
+
+// xHedge 업비트 X 현물 spot + 바이낸스 XUSDT 숏 fut 스냅샷 — 매칭 min(spot, fut), 나머지는 미매칭.
+func xHedge(spot, fut float64, spotFailed bool) HedgedPositionsResponse {
+	p := sfPair("binance", "XUSDT", 150)
+	m := min(spot, fut)
+	p.SpotLeg.Size, p.FuturesLeg.Size, p.MatchedSize = m, m, m
+	r := HedgedPositionsResponse{Pairs: []HedgedPositionPair{p}}
+	if fut > m {
+		rest := umLeg("binance", "XUSDT", "short", 150)
+		rest.Size = fut - m
+		r.Unmatched = append(r.Unmatched, rest)
+	}
+	if spot > m {
+		r.Unmatched = append(r.Unmatched, HedgedPositionLeg{Exchange: "upbit", MarketType: "spot", Symbol: "X", Side: "holding", Size: spot - m})
+	}
+	if spotFailed {
+		r.FailedExchanges = []FailedExchange{{Exchange: "upbit", Scope: "spot"}}
+	}
+	return r
+}
+
+const xCut = "crit short X cut x2 Sosumi Sosumi Sosumi"
+
+// N16: sf 헷지 (업비트 X 현물 + 바이낸스 XUSDT 숏) — 현물도 같이 줄면 급감 음성 생략, 텔레그램 급감은 그대로.
+func TestLiqCutVoiceSkipsPairedSpotDrop(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		steps []HedgedPositionsResponse
+		voice string
+	}{
+		{"both legs cut", []HedgedPositionsResponse{xHedge(700, 700, false)}, ""},
+		{"futures only", []HedgedPositionsResponse{xHedge(1000, 700, false)}, xCut},
+		{"spot first then futures", []HedgedPositionsResponse{xHedge(700, 1000, false), xHedge(700, 700, false)}, ""},
+		{"spot sold 3 minutes earlier", append(slices.Repeat([]HedgedPositionsResponse{xHedge(700, 1000, false)}, 36), xHedge(700, 700, false)), xCut},     // 2분 넘은 현물 기준은 새로 잡힌다
+		{"paired cut after an old spot sale", append(slices.Repeat([]HedgedPositionsResponse{xHedge(700, 1000, false)}, 36), xHedge(400, 700, false)), ""}, // 새로 잡힌 기준 700 에서 같이 줄임
+		{"spot untrusted", []HedgedPositionsResponse{xHedge(700, 700, true)}, xCut},
+		{"spot rose then back", []HedgedPositionsResponse{xHedge(1300, 1000, false), xHedge(1000, 1000, false), xHedge(1000, 700, false)}, xCut}, // 현물이 늘어도 기준은 안 오른다
+		{"sf pair missing now", []HedgedPositionsResponse{{Unmatched: []HedgedPositionLeg{ // 짝이 없으면 현물을 모른다 → 말한다
+			{Exchange: "binance", MarketType: "futures", Symbol: "XUSDT", Side: "short", Size: 700, MarkPrice: 40, EntryPrice: 40, LiquidationPrice: fp(100), Leverage: 3},
+			{Exchange: "upbit", MarketType: "spot", Symbol: "X", Side: "holding", Size: 700}}}}, xCut},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newLiqTest(t)
+			h.on("binance", "XUSDT")
+			h.snap = xHedge(1000, 1000, false)
+			var seen int
+			h.tick(0)
+			h.newSent(&seen)
+			for _, st := range c.steps {
+				h.snap = st
+				h.tick(5 * time.Second)
+			}
+			if got := h.spoken(); got != c.voice {
+				t.Fatalf("voice: want %q, got %q", c.voice, got)
+			}
+			if n := h.newSent(&seen); n != 1 || !strings.Contains(h.last(), "[포지션 급감] binance XUSDT — 1000 → 700 (-30%)") {
+				t.Fatalf("telegram drop line unchanged: %d %q", n, h.sent)
+			}
+		})
+	}
+}
+
+// N16c: 이 앱의 청산 (quiet) 도 현물 기준을 따라간다 — 같이 줄인 뒤 선물만 더 줄면 말한다.
+func TestLiqCutVoiceQuietUpdatesSpotBaseline(t *testing.T) {
+	h := newLiqTest(t)
+	closing := false
+	h.s.closing = func(string, string) bool { return closing }
+	h.on("binance", "XUSDT")
+	h.snap = xHedge(1000, 1000, false)
+	h.tick(0)
+	closing, h.snap = true, xHedge(700, 700, false)
+	h.tick(5 * time.Second)
+	closing, h.snap = false, xHedge(700, 500, false)
+	h.tick(5 * time.Second)
+	if got := h.spoken(); got != xCut {
+		t.Fatalf("futures cut after own paired close: want %q, got %q", xCut, got)
+	}
+}
+
+// N16d: 현물은 이 선물 키와 짝인 현물 거래소 것만 본다. 같은 코인 숏 2개 (업비트 현물+바이낸스 숏, 빗썸 현물+바이빗 숏) —
+// 빗썸 쪽이 줄어도 바이낸스 숏 급감을 가리지 않는다. 짝 현물 거래소 목록이 바뀌면 짝으로 보지 않는다.
+func TestLiqCutVoiceSpotScopedToPairedExchange(t *testing.T) {
+	pair := func(spotEx, futEx string, size float64) HedgedPositionPair {
+		p := sfPair(futEx, "XUSDT", 150)
+		p.SpotLeg.Exchange = spotEx
+		p.SpotLeg.Size, p.FuturesLeg.Size, p.MatchedSize = size, size, size
+		return p
+	}
+	bybitRest := umLeg("bybit", "XUSDT", "short", 150)
+	bybitRest.Size = 500
+	upbitRest := HedgedPositionLeg{Exchange: "upbit", MarketType: "spot", Symbol: "X", Side: "holding", Size: 300}
+	twoShorts := HedgedPositionsResponse{Pairs: []HedgedPositionPair{pair("upbit", "binance", 500), pair("bithumb", "bybit", 500)}}
+	binanceCut := HedgedPositionsResponse{Pairs: []HedgedPositionPair{pair("upbit", "binance", 200)}, Unmatched: []HedgedPositionLeg{upbitRest}}
+	for _, c := range []struct {
+		name  string
+		start HedgedPositionsResponse
+		steps []HedgedPositionsResponse
+		line  string
+	}{
+		{"other pair closed in the same snapshot", twoShorts, []HedgedPositionsResponse{binanceCut}, "500 → 200 (-60%)"},
+		{"other spot sold 5s earlier", twoShorts, []HedgedPositionsResponse{
+			{Pairs: []HedgedPositionPair{pair("upbit", "binance", 500)}, Unmatched: []HedgedPositionLeg{bybitRest}},
+			{Pairs: binanceCut.Pairs, Unmatched: []HedgedPositionLeg{upbitRest, bybitRest}}}, "500 → 200 (-60%)"},
+		{"pair exchanges changed", HedgedPositionsResponse{Pairs: []HedgedPositionPair{pair("upbit", "binance", 500), pair("bithumb", "binance", 500)}},
+			[]HedgedPositionsResponse{{Pairs: []HedgedPositionPair{pair("upbit", "binance", 500)}}}, "1000 → 500 (-50%)"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newLiqTest(t)
+			h.on("binance", "XUSDT")
+			h.snap = c.start
+			var seen int
+			h.tick(0)
+			h.newSent(&seen)
+			for _, st := range c.steps {
+				h.snap = st
+				h.tick(5 * time.Second)
+			}
+			if got := h.spoken(); got != xCut {
+				t.Fatalf("binance cut voice: want %q, got %q", xCut, got)
+			}
+			if n := h.newSent(&seen); n != 1 || !strings.Contains(h.last(), "[포지션 급감] binance XUSDT — "+c.line) {
+				t.Fatalf("telegram drop line unchanged: %d %q", n, h.sent)
+			}
+		})
+	}
+}
+
+// N16b: 1000x 선물 (1000PEPEUSDT, 현물 단위 = 선물 × 1000) — 현물 감소는 배수를 곱한 선물 감소와 비교한다.
+func TestLiqCutVoicePairedSpotDropScaled(t *testing.T) {
+	snap := func(spot, fut float64) HedgedPositionsResponse { // 현물 spot (현물 단위), 선물 fut 전부 매칭, 남는 현물은 미매칭
+		p := sfPair("binance", "1000PEPEUSDT", 150)
+		p.Coin, p.FuturesLeg.PriceScaleFactor = "PEPE", 1000
+		p.SpotLeg.Size, p.FuturesLeg.Size, p.MatchedSize = fut*1000, fut, fut
+		return HedgedPositionsResponse{Pairs: []HedgedPositionPair{p},
+			Unmatched: []HedgedPositionLeg{{Exchange: "upbit", MarketType: "spot", Symbol: "PEPE", Side: "holding", Size: spot - fut*1000}}}
+	}
+	for _, c := range []struct {
+		name  string
+		spot  float64
+		voice string
+	}{
+		{"both legs cut", 7000, ""},
+		{"spot barely moved", 9990, "crit short PEPE cut x2 Sosumi Sosumi Sosumi"}, // 배수 없이 비교하면 10 ≥ 2.4 로 생략돼 버린다
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newLiqTest(t)
+			h.on("binance", "1000PEPEUSDT")
+			h.snap = snap(10000, 10)
+			var seen int
+			h.tick(0)
+			h.newSent(&seen)
+			h.snap = snap(c.spot, 7)
+			h.tick(5 * time.Second)
+			if got := h.spoken(); got != c.voice {
+				t.Fatalf("voice: want %q, got %q", c.voice, got)
+			}
+			if n := h.newSent(&seen); n != 1 || !strings.Contains(h.last(), "[포지션 급감] binance 1000PEPEUSDT — 10 → 7 (-30%)") {
+				t.Fatalf("telegram drop line unchanged: %d %q", n, h.sent)
+			}
+		})
+	}
+}
+
+// N17: 사라짐 음성은 x2 이고 방금 말한 급감 음성의 10분에 막히지 않는다.
+func TestLiqGoneVoiceAfterCut(t *testing.T) {
+	h := newLiqTest(t)
+	h.on("bybit", "BTCUSDT")
+	h.snap.Pairs = []HedgedPositionPair{netPair(10)}
+	h.tick(0)
+	h.snap.Pairs = []HedgedPositionPair{netPair(5)}
+	h.tick(5 * time.Second)
+	if got := h.spoken(); got != cutVoice {
+		t.Fatalf("setup cut voice: %q", got)
+	}
+	h.snap.Pairs = nil
+	h.tick(5 * time.Second)
+	h.tick(5 * time.Second)
+	if got := h.spoken(); got != goneVoice {
+		t.Fatalf("gone voice right after a cut voice: %q", got)
 	}
 }
 
