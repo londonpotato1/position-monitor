@@ -318,7 +318,8 @@ func (pc *PositionCache) rebuild(ctx context.Context, full bool, only string) {
 		for _, pair := range resp.Pairs {
 			switch pair.PairType {
 			case "spot_futures":
-				if err := pc.wsManager.SubscribeForPair(pair.SpotLeg.Exchange, pair.FuturesLeg.Exchange, pair.Coin); err != nil {
+				futCoin := exchange.ResolveCommonCoin(pair.SpotLeg.Exchange, pair.Coin) // 업비트 MEME2 짝의 선물 시세는 MEME
+				if err := pc.wsManager.SubscribeForPair(pair.SpotLeg.Exchange, pair.Coin, pair.FuturesLeg.Exchange, futCoin); err != nil {
 					pc.logger.Warn().Err(err).Str("coin", pair.Coin).Msg("WS SubscribeForPair 실패")
 				}
 			case "futures_futures":
@@ -585,6 +586,7 @@ func (pc *PositionCache) matchPairs(spots []spotHolding, futures []futuresPos) H
 	// === Phase 1: 현물 + 숏 선물 매칭 (best-fit: matchedSize 최대화) ===
 	for _, spot := range spots {
 		matched := false
+		commonCoin := exchange.ResolveCommonCoin(spot.exchange, spot.coin) // 업비트 MEME2 → MEME. 현물 다리·PairID 는 spot.coin 그대로
 
 		// spotSize: 국내/해외 모두 Total 기준 (Free+Used). 활성 매도주문 수량 포함.
 		spotSize := spot.total
@@ -601,7 +603,7 @@ func (pc *PositionCache) matchPairs(spots []spotHolding, futures []futuresPos) H
 			if fe.tradFi {
 				continue // 비암호 선물은 현물과 짝짓지 않음
 			}
-			if !strings.EqualFold(spot.coin, fe.domCoin) {
+			if !strings.EqualFold(commonCoin, fe.domCoin) {
 				continue
 			}
 			hasSameCoin = true

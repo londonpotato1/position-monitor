@@ -14,11 +14,17 @@ import (
 // WS 연결이 끊어진 후 cache 에 영구 잔존하는 데이터를 필터하는 용도.
 const staleThreshold = 5 * time.Minute
 
+// maxFeedLag 로컬 수신 시각 - 거래소 이벤트 시각 허용 상한. 넘으면 GetFresh 가 거부.
+// 12-05 Binance 선물 /public 스트림이 끊기지 않은 채 최대 ~75초 늦게 도착 — 로컬 수신 시각만 보면
+// fresh 로 오판한다 (그때는 선물 depth 를 b/a 로 못 읽어 이 판정에 들어오지 않았음, 같은 커밋에서 수정).
+const maxFeedLag = 5 * time.Second
+
 // PriceEntry 단일 심볼의 가격 캐시 엔트리
 type PriceEntry struct {
-	Bid       float64
-	Ask       float64
-	Timestamp time.Time
+	Bid          float64
+	Ask          float64
+	Timestamp    time.Time // 로컬 수신 시각
+	ExchangeTime time.Time // 거래소 이벤트 시각 (zero = 정보 없음)
 }
 
 // IsStale 5분 임계값 기준 stale 여부
@@ -28,9 +34,10 @@ func (p *PriceEntry) IsStale() bool {
 
 // OrderbookEntry 오더북 캐시 엔트리
 type OrderbookEntry struct {
-	Bids      [][2]float64 // [price, qty] (높은가격순)
-	Asks      [][2]float64 // [price, qty] (낮은가격순)
-	Timestamp time.Time
+	Bids         [][2]float64 // [price, qty] (높은가격순)
+	Asks         [][2]float64 // [price, qty] (낮은가격순)
+	Timestamp    time.Time    // 로컬 수신 시각
+	ExchangeTime time.Time    // 거래소 이벤트 시각 (zero = 정보 없음)
 }
 
 // IsStale 5분 임계값 기준 stale 여부
@@ -52,8 +59,8 @@ func NewPriceCache() *PriceCache {
 	}
 }
 
-// Set 가격 업데이트
-func (c *PriceCache) Set(exchange, symbol string, marketType MarketType, bid, ask float64) {
+// Set 가격 업데이트. ts = 어댑터가 넘긴 거래소 이벤트 시각.
+func (c *PriceCache) Set(exchange, symbol string, marketType MarketType, bid, ask float64, ts time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -64,33 +71,14 @@ func (c *PriceCache) Set(exchange, symbol string, marketType MarketType, bid, as
 		c.data[exchange][symbol] = make(map[MarketType]*PriceEntry)
 	}
 	c.data[exchange][symbol][marketType] = &PriceEntry{
-		Bid:       bid,
-		Ask:       ask,
-		Timestamp: time.Now(),
+		Bid:          bid,
+		Ask:          ask,
+		Timestamp:    time.Now(),
+		ExchangeTime: ts,
 	}
 }
 
-// Get 가격 조회 (stale 체크 없음). stale 판정은 호출자가 직접.
-func (c *PriceCache) Get(exchange, symbol string, marketType MarketType) (bid, ask float64, ok bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	symbols := c.data[exchange]
-	if symbols == nil {
-		return 0, 0, false
-	}
-	markets := symbols[symbol]
-	if markets == nil {
-		return 0, 0, false
-	}
-	entry := markets[marketType]
-	if entry == nil {
-		return 0, 0, false
-	}
-	return entry.Bid, entry.Ask, true
-}
-
-// GetFresh stale 아닌 가격만 조회
+// GetFresh stale 아니고 수신 지연이 maxFeedLag 이하인 가격만 조회
 func (c *PriceCache) GetFresh(exchange, symbol string, marketType MarketType) (bid, ask float64, ok bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -105,6 +93,9 @@ func (c *PriceCache) GetFresh(exchange, symbol string, marketType MarketType) (b
 	}
 	entry := markets[marketType]
 	if entry == nil || entry.IsStale() {
+		return 0, 0, false
+	}
+	if !entry.ExchangeTime.IsZero() && entry.Timestamp.Sub(entry.ExchangeTime) > maxFeedLag {
 		return 0, 0, false
 	}
 	return entry.Bid, entry.Ask, true
@@ -135,8 +126,8 @@ func NewOrderbookCache() *OrderbookCache {
 	}
 }
 
-// Set 오더북 업데이트
-func (c *OrderbookCache) Set(exchange, symbol string, marketType MarketType, bids, asks [][2]float64) {
+// Set 오더북 업데이트. ts = 어댑터가 넘긴 거래소 이벤트 시각.
+func (c *OrderbookCache) Set(exchange, symbol string, marketType MarketType, bids, asks [][2]float64, ts time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -147,33 +138,14 @@ func (c *OrderbookCache) Set(exchange, symbol string, marketType MarketType, bid
 		c.data[exchange][symbol] = make(map[MarketType]*OrderbookEntry)
 	}
 	c.data[exchange][symbol][marketType] = &OrderbookEntry{
-		Bids:      bids,
-		Asks:      asks,
-		Timestamp: time.Now(),
+		Bids:         bids,
+		Asks:         asks,
+		Timestamp:    time.Now(),
+		ExchangeTime: ts,
 	}
 }
 
-// Get 오더북 조회 (stale 체크 없음)
-func (c *OrderbookCache) Get(exchange, symbol string, marketType MarketType) (bids, asks [][2]float64, ok bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	symbols := c.data[exchange]
-	if symbols == nil {
-		return nil, nil, false
-	}
-	markets := symbols[symbol]
-	if markets == nil {
-		return nil, nil, false
-	}
-	entry := markets[marketType]
-	if entry == nil {
-		return nil, nil, false
-	}
-	return entry.Bids, entry.Asks, true
-}
-
-// GetFresh stale 아닌 오더북만 조회
+// GetFresh stale 아니고 수신 지연이 maxFeedLag 이하인 오더북만 조회
 func (c *OrderbookCache) GetFresh(exchange, symbol string, marketType MarketType) (bids, asks [][2]float64, ok bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -188,6 +160,9 @@ func (c *OrderbookCache) GetFresh(exchange, symbol string, marketType MarketType
 	}
 	entry := markets[marketType]
 	if entry == nil || entry.IsStale() {
+		return nil, nil, false
+	}
+	if !entry.ExchangeTime.IsZero() && entry.Timestamp.Sub(entry.ExchangeTime) > maxFeedLag {
 		return nil, nil, false
 	}
 	return entry.Bids, entry.Asks, true

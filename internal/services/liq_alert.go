@@ -28,6 +28,7 @@ import (
 	"unicode/utf8"
 
 	localdb "github.com/londonpotato1/position-monitor/internal/db"
+	"github.com/londonpotato1/position-monitor/internal/exchange"
 	"github.com/londonpotato1/position-monitor/internal/notify"
 
 	"github.com/rs/zerolog"
@@ -477,7 +478,7 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 				sfOf[k] = p
 			}
 			if p.SpotLeg != nil {
-				held[[2]string{p.SpotLeg.Exchange, strings.ToUpper(p.Coin)}] += p.SpotLeg.Size
+				held[[2]string{p.SpotLeg.Exchange, strings.ToUpper(exchange.ResolveCommonCoin(p.SpotLeg.Exchange, p.Coin))}] += p.SpotLeg.Size
 				if !slices.Contains(spotExOf[k], p.SpotLeg.Exchange) {
 					spotExOf[k] = append(spotExOf[k], p.SpotLeg.Exchange)
 				}
@@ -502,7 +503,7 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 				targets[k] = liqTarget{name, u}
 			}
 		} else if u.MarketType == "spot" {
-			held[[2]string{u.Exchange, strings.ToUpper(u.Symbol)}] += u.Size
+			held[[2]string{u.Exchange, strings.ToUpper(exchange.ResolveCommonCoin(u.Exchange, u.Symbol))}] += u.Size
 		}
 	}
 	futFailed, spotFailed := map[string]bool{}, false
@@ -654,11 +655,12 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 			s.forcedMu.Unlock()
 		}
 		spot, ex, factor := 0.0, "", 1.0 // 이 키 짝 현물 거래소들의 지금 그 코인 현물 합 (짝 없음·현물 조회 실패 = 0, 목록 "")
-		if p := sfOf[k]; p != nil && !spotFailed {
+		if p := sfOf[k]; p != nil && p.SpotLeg != nil && !spotFailed {
 			slices.Sort(spotExOf[k])
 			ex = strings.Join(spotExOf[k], ",")
+			coin := strings.ToUpper(exchange.ResolveCommonCoin(p.SpotLeg.Exchange, p.Coin)) // held 키와 같은 공통 코드 (빗썸 MEME·업비트 MEME2 → MEME), 첫 행 코인과 무관
 			for _, e := range spotExOf[k] {
-				spot += held[[2]string{e, strings.ToUpper(p.Coin)}]
+				spot += held[[2]string{e, coin}]
 			}
 			if f := p.FuturesLeg.PriceScaleFactor; f != 0 {
 				factor = f

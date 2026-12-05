@@ -427,3 +427,75 @@ func TestPositionCacheFullRebuildNotBlockedByExchangeRebuild(t *testing.T) {
 	close(relP)
 	within(t, doneP, "exchange rebuild")
 }
+
+// 업비트만 MEME2 로 상장 (해외 선물은 MEME, 같은 토큰) — 공통 코드로 짝짓되
+// 현물 다리·PairID·Coin 은 업비트 코드 그대로 (청산 현물 주문 KRW-MEME2), 선물 쪽은 공통 코드로 되돌린다.
+// UP2·MET2·AMP2 는 별칭 아님 — UP2·AMP2 는 Gate UP·AMP 선물과 다른 토큰이라 짝지으면 가짜 헷지가 된다.
+func TestMatchPairsUpbitCoinAlias(t *testing.T) {
+	short := func(ex, sym string, size float64) futuresPos {
+		return futuresPos{exchange: ex, coin: extractCoin(sym), position: &exchange.Position{Symbol: sym, Side: "short", Size: size}}
+	}
+	for _, tc := range []struct {
+		name          string
+		spot          spotHolding
+		fut           futuresPos
+		wantPair      string   // "" = 짝 없음
+		wantUnmatched []string // "exchange/symbol"
+	}{
+		{"upbit MEME2 + binance MEME (현물 초과분은 MEME2 미매칭)", spotHolding{exchange: "upbit", coin: "MEME2", total: 1500, isDomestic: true},
+			short("binance", "MEMEUSDT", 1000), "upbit_binance_MEME2", []string{"upbit/MEME2"}},
+		{"upbit UP2 는 gate UP 과 짝짓지 않음", spotHolding{exchange: "upbit", coin: "UP2", total: 100, isDomestic: true},
+			short("gate", "UP_USDT", 100), "", []string{"gate/UP_USDT", "upbit/UP2"}},
+		{"upbit MET2 는 okx MET 와 짝짓지 않음", spotHolding{exchange: "upbit", coin: "MET2", total: 100, isDomestic: true},
+			short("okx", "MET-USDT-SWAP", 100), "", []string{"okx/MET-USDT-SWAP", "upbit/MET2"}},
+		{"upbit AMP2 는 gate AMP 와 짝짓지 않음", spotHolding{exchange: "upbit", coin: "AMP2", total: 100, isDomestic: true},
+			short("gate", "AMP_USDT", 100), "", []string{"gate/AMP_USDT", "upbit/AMP2"}},
+		{"bithumb MEME2 는 별칭 아님", spotHolding{exchange: "bithumb", coin: "MEME2", total: 100, isDomestic: true},
+			short("binance", "MEMEUSDT", 100), "", []string{"binance/MEMEUSDT", "bithumb/MEME2"}},
+		{"binance 현물 MEME2 는 별칭 아님", spotHolding{exchange: "binance", coin: "MEME2", total: 100},
+			short("binance", "MEMEUSDT", 100), "", []string{"binance/MEME2", "binance/MEMEUSDT"}},
+		{"upbit 일반 MEME 는 그대로 짝", spotHolding{exchange: "upbit", coin: "MEME", total: 100, isDomestic: true},
+			short("binance", "MEMEUSDT", 100), "upbit_binance_MEME", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := NewPositionCache(nil, 0, zerolog.Nop()).matchPairs([]spotHolding{tc.spot}, []futuresPos{tc.fut})
+			var unmatched []string
+			for _, leg := range result.Unmatched {
+				unmatched = append(unmatched, leg.Exchange+"/"+leg.Symbol)
+			}
+			if !reflect.DeepEqual(unmatched, tc.wantUnmatched) {
+				t.Fatalf("unmatched %v, want %v", unmatched, tc.wantUnmatched)
+			}
+			if tc.wantPair == "" {
+				if len(result.Pairs) != 0 {
+					t.Fatalf("expected no pair: %+v", result.Pairs)
+				}
+				return
+			}
+			if len(result.Pairs) != 1 {
+				t.Fatalf("expected one pair %s: %+v", tc.wantPair, result)
+			}
+			p := result.Pairs[0]
+			if p.PairID != tc.wantPair || p.PairType != "spot_futures" || p.Coin != tc.spot.coin ||
+				p.SpotLeg.Symbol != tc.spot.coin || p.FuturesLeg.Symbol != tc.fut.position.Symbol {
+				t.Fatalf("pair %s coin=%s spot=%s futures=%s, want %s coin/spot=%s futures=%s",
+					p.PairID, p.Coin, p.SpotLeg.Symbol, p.FuturesLeg.Symbol, tc.wantPair, tc.spot.coin, tc.fut.position.Symbol)
+			}
+			// 청산 경로: PairID 코인 → 공통 코드 → 선물 base 가 보유 계약과 같아야 한다
+			if base, _ := exchange.ResolveFuturesMapping(tc.fut.exchange, exchange.ResolveCommonCoin(tc.spot.exchange, p.Coin)); base != tc.fut.coin {
+				t.Fatalf("close path futures base %s, want %s", base, tc.fut.coin)
+			}
+		})
+	}
+
+	// 청산 알림 안전망: 업비트 MEME2 짝을 이 앱이 청산 중이면 바이낸스 MEMEUSDT 급감은 제 청산이다
+	cs := NewCloseService(nil, zerolog.Nop())
+	release, err := cs.acquireInFlight("upbit_binance_MEME2", "manual_close")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if !cs.ClosingFutures("binance", "MEMEUSDT") || cs.ClosingFutures("bybit", "MEMEUSDT") {
+		t.Fatalf("ClosingFutures upbit_binance_MEME2: want binance MEMEUSDT true, bybit false")
+	}
+}

@@ -83,10 +83,10 @@ func (m *Manager) RegisterClient(client PublicWSClient) {
 	m.clients[name] = client
 
 	client.SetOnTicker(func(symbol string, marketType MarketType, bid, ask float64, ts time.Time) {
-		m.priceCache.Set(name, symbol, marketType, bid, ask)
+		m.priceCache.Set(name, symbol, marketType, bid, ask, ts)
 	})
 	client.SetOnOrderbook(func(symbol string, marketType MarketType, bids, asks [][2]float64, ts time.Time) {
-		m.orderbookCache.Set(name, symbol, marketType, bids, asks)
+		m.orderbookCache.Set(name, symbol, marketType, bids, asks, ts)
 	})
 }
 
@@ -276,36 +276,26 @@ func (m *Manager) decRef(exchange, symbol string, marketType MarketType) {
 }
 
 // SubscribeForPair 페어 양쪽 동시 구독 헬퍼.
-// spotEx 는 MarketSpot, futEx 는 MarketFutures 로 자동 전달.
-func (m *Manager) SubscribeForPair(spotEx, futEx, coin string) error {
-	if err := m.Subscribe(spotEx, coin, MarketSpot); err != nil {
+// spotEx 는 MarketSpot, futEx 는 MarketFutures 로 자동 전달. 코인은 각 거래소 코드 (업비트 MEME2 ↔ 선물 MEME).
+func (m *Manager) SubscribeForPair(spotEx, spotCoin, futEx, futCoin string) error {
+	if err := m.Subscribe(spotEx, spotCoin, MarketSpot); err != nil {
 		return err
 	}
-	if err := m.Subscribe(futEx, coin, MarketFutures); err != nil {
-		_ = m.Unsubscribe(spotEx, coin, MarketSpot)
+	if err := m.Subscribe(futEx, futCoin, MarketFutures); err != nil {
+		_ = m.Unsubscribe(spotEx, spotCoin, MarketSpot)
 		return err
 	}
 	return nil
 }
 
-// UnsubscribeForPair 페어 양쪽 동시 해지. 한쪽 실패해도 나머지는 시도.
-func (m *Manager) UnsubscribeForPair(spotEx, futEx, coin string) error {
-	err1 := m.Unsubscribe(spotEx, coin, MarketSpot)
-	err2 := m.Unsubscribe(futEx, coin, MarketFutures)
-	if err1 != nil {
-		return err1
-	}
-	return err2
-}
-
-// GetPrice 캐시된 bid/ask 조회
+// GetPrice 캐시된 bid/ask 조회 (fresh 만 — 5분 stale 또는 거래소 시각 대비 지연 시 ok=false)
 func (m *Manager) GetPrice(exchange, symbol string, marketType MarketType) (bid, ask float64, ok bool) {
-	return m.priceCache.Get(exchange, symbol, marketType)
+	return m.priceCache.GetFresh(exchange, symbol, marketType)
 }
 
-// GetOrderbook 캐시된 오더북 조회
+// GetOrderbook 캐시된 오더북 조회 (fresh 만 — 5분 stale 또는 거래소 시각 대비 지연 시 ok=false)
 func (m *Manager) GetOrderbook(exchange, symbol string, marketType MarketType) (bids, asks [][2]float64, ok bool) {
-	return m.orderbookCache.Get(exchange, symbol, marketType)
+	return m.orderbookCache.GetFresh(exchange, symbol, marketType)
 }
 
 // sleepCtx ctx 취소 시 false 반환, 정상 sleep 시 true.

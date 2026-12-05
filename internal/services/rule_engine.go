@@ -354,7 +354,7 @@ func (re *RuleEngine) computeValue(conditionType string, pair HedgedPositionPair
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		rate, err := frProvider.GetFundingRate(ctx, pair.Coin)
+		rate, err := frProvider.GetFundingRate(ctx, exchange.ResolveCommonCoin(pair.SpotLeg.Exchange, pair.Coin)) // 업비트 MEME2 짝 → MEME
 		if err != nil {
 			re.logger.Warn().Err(err).Str("pairID", pair.PairID).Msg("funding rate 조회 실패")
 			return 0, false

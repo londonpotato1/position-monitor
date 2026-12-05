@@ -427,11 +427,17 @@ func (c *PublicWSClient) dispatch(raw []byte, market string, mt gap.MarketType) 
 
 // handleBookTicker bookTicker 파싱 → onTicker 콜백.
 // msg.Symbol 은 native ("ETHUSDT") → coin ("ETH") 로 역변환 후 콜백.
+// 선물은 E(이벤트 시각 ms) 를 ts 로, 현물은 E 가 없어 로컬 시각.
 func (c *PublicWSClient) handleBookTicker(data []byte, mt gap.MarketType) {
+	// encoding/json 은 대소문자 무시 매칭 — e/B/A 를 정확 매칭 필드로 받아야 E/b/a 를 덮어쓰지 않는다.
 	var msg struct {
-		Symbol string `json:"s"`
-		Bid    string `json:"b"`
-		Ask    string `json:"a"`
+		Event     string `json:"e"`
+		EventTime int64  `json:"E"`
+		Symbol    string `json:"s"`
+		Bid       string `json:"b"`
+		BidQty    string `json:"B"`
+		Ask       string `json:"a"`
+		AskQty    string `json:"A"`
 	}
 	if err := json.Unmarshal(data, &msg); err != nil || msg.Symbol == "" {
 		return
@@ -445,20 +451,30 @@ func (c *PublicWSClient) handleBookTicker(data []byte, mt gap.MarketType) {
 	if coin == "" {
 		return
 	}
+	ts := time.Now()
+	if msg.EventTime > 0 {
+		ts = time.UnixMilli(msg.EventTime)
+	}
 	c.cbMu.RLock()
 	fn := c.onTicker
 	c.cbMu.RUnlock()
 	if fn != nil {
-		fn(coin, mt, bid, ask, time.Now())
+		fn(coin, mt, bid, ask, ts)
 	}
 }
 
 // handleDepth Partial Book Depth 파싱 → onOrderbook 콜백.
+// 현물: lastUpdateId/bids/asks (이벤트 시각 없음). 선물: e/E/T/s/U/u/pu/b/a.
 func (c *PublicWSClient) handleDepth(data []byte, streamName string, market string, mt gap.MarketType) {
+	// Event 는 "e" 가 대소문자 무시 매칭으로 EventTime 에 들어가 파싱이 깨지는 것을 막는다.
 	var msg struct {
-		Symbol string     `json:"s"`
-		Bids   [][]string `json:"bids"`
-		Asks   [][]string `json:"asks"`
+		Event     string     `json:"e"`
+		EventTime int64      `json:"E"`
+		Symbol    string     `json:"s"`
+		Bids      [][]string `json:"bids"`
+		Asks      [][]string `json:"asks"`
+		FutBids   [][]string `json:"b"`
+		FutAsks   [][]string `json:"a"`
 	}
 	if err := json.Unmarshal(data, &msg); err != nil {
 		return
@@ -478,17 +494,27 @@ func (c *PublicWSClient) handleDepth(data []byte, streamName string, market stri
 		return
 	}
 
+	if len(msg.Bids) == 0 {
+		msg.Bids = msg.FutBids
+	}
+	if len(msg.Asks) == 0 {
+		msg.Asks = msg.FutAsks
+	}
 	bids := wsParseBook(msg.Bids)
 	asks := wsParseBook(msg.Asks)
 	if len(bids) == 0 || len(asks) == 0 {
 		return
 	}
 
+	ts := time.Now()
+	if msg.EventTime > 0 {
+		ts = time.UnixMilli(msg.EventTime)
+	}
 	c.cbMu.RLock()
 	fn := c.onOrderbook
 	c.cbMu.RUnlock()
 	if fn != nil {
-		fn(coin, mt, bids, asks, time.Now())
+		fn(coin, mt, bids, asks, ts)
 	}
 }
 

@@ -53,6 +53,22 @@ var FuturesRegistry = map[string]map[string]FuturesMapping{
 	},
 }
 
+// spotCoinAlias 거래소별 현물 코드 → 해외 선물 공통 코드 (같은 토큰인데 업비트만 다른 코드로 상장).
+// 업비트 UP2·AMP2 는 Gate UP·AMP 선물과 다른 토큰이라 넣지 않는다 (짝지으면 가짜 헷지).
+var spotCoinAlias = map[string]map[string]string{
+	"upbit": {
+		"MEME2": "MEME", // Memecoin(ERC-20 contract address 0xb131f4a55907b10d1f0a50d8ab8fa09ec342cd74): 바이낸스·Gate·Bitget MEME 와 컨트랙트 동일 (업비트 공지 6853)
+	},
+}
+
+// ResolveCommonCoin 현물 거래소 코드 → 해외 공통 코드 (별칭 없으면 그대로). 선물 쪽 조회·매칭에만 쓴다 — 현물 주문은 거래소 코드 그대로.
+func ResolveCommonCoin(exchangeName, coin string) string {
+	if common, ok := spotCoinAlias[strings.ToLower(exchangeName)][strings.ToUpper(coin)]; ok {
+		return common
+	}
+	return coin
+}
+
 // reverseRegistry 역방향 매핑 캐시: map[exchange]map[futuresBase]{spotBase, factor}
 // init()에서 FuturesRegistry로부터 자동 생성
 var reverseRegistry map[string]map[string]FuturesMapping

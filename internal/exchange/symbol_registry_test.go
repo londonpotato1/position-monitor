@@ -27,6 +27,19 @@ func TestSymbolRegistryMappings(t *testing.T) {
 	}
 }
 
+// 업비트 MEME2 만 해외 공통 코드 MEME 로. UP2·MET2·AMP2 는 별칭 아님 (UP2·AMP2 는 Gate UP·AMP 와 다른 토큰). 다른 거래소의 같은 이름은 바꾸지 않는다.
+func TestResolveCommonCoin(t *testing.T) {
+	for _, tc := range []struct{ ex, coin, want string }{
+		{"upbit", "MEME2", "MEME"}, {"upbit", "UP2", "UP2"}, {"upbit", "MET2", "MET2"}, {"upbit", "AMP2", "AMP2"},
+		{"upbit", "MEME", "MEME"}, {"upbit", "BTC", "BTC"},
+		{"bithumb", "MEME2", "MEME2"}, {"binance", "MEME2", "MEME2"}, {"binance", "UP2", "UP2"},
+	} {
+		if got := ResolveCommonCoin(tc.ex, tc.coin); got != tc.want {
+			t.Errorf("ResolveCommonCoin(%s, %s) = %s, want %s", tc.ex, tc.coin, got, tc.want)
+		}
+	}
+}
+
 // 청산 경로는 이미 변환된 선물 base를 어댑터에 넘기고 어댑터가 다시 변환한다 → 선물 base가 같은 거래소의 현물 키이면 이중 변환된다.
 func TestSymbolRegistryFuturesBaseNotSpotKey(t *testing.T) {
 	for exName, spotMap := range FuturesRegistry {

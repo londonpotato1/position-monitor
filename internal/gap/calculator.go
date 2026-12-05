@@ -123,11 +123,11 @@ func (g *GapCalculator) CalculateGapEligibleVolume(
 
 	spotBids, _, ok := g.wsManager.GetOrderbook(spotEx, spotSymbol, MarketSpot)
 	if !ok || len(spotBids) == 0 {
-		return nil, fmt.Errorf("spot orderbook unavailable: %s/%s", spotEx, spotSymbol)
+		return nil, fmt.Errorf("spot orderbook unavailable or delayed: %s/%s", spotEx, spotSymbol)
 	}
 	_, futAsks, ok := g.wsManager.GetOrderbook(futEx, futSymbol, MarketFutures)
 	if !ok || len(futAsks) == 0 {
-		return nil, fmt.Errorf("fut orderbook unavailable: %s/%s", futEx, futSymbol)
+		return nil, fmt.Errorf("fut orderbook unavailable or delayed: %s/%s", futEx, futSymbol)
 	}
 
 	// 환율 (Kimchi 페어만)

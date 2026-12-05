@@ -324,3 +324,21 @@ func TestCloseHedgedPairWalk_MinNotional_Skip(t *testing.T) {
 		t.Fatalf("minNotional orders placed dom=%d fut=%d", len(dom.orders), len(ovs.futOrders))
 	}
 }
+
+// 업비트 MEME2 짝 청산: 현물 주문은 업비트 코드 MEME2 (KRW-MEME2), 선물 주문은 공통 코드 MEME (MEMEUSDT) — legacy·walk 둘 다.
+func TestCloseHedgedPair_UpbitAliasSymbols(t *testing.T) {
+	for _, walk := range []bool{false, true} {
+		kr, fr := freshOrderbooks()
+		cs, dom, ovs := newWalkTestService(&fakeCloseWalkProvider{result: walkResult(1)}, walk, kr, fr)
+		ovs.position.Symbol = "MEMEUSDT"
+		if _, err := cs.CloseHedgedPair(context.Background(), "upbit_binance_MEME2", 1, false); err != nil {
+			t.Fatalf("walk=%v close err: %v", walk, err)
+		}
+		if len(dom.orders) != 1 || len(ovs.futOrders) != 1 {
+			t.Fatalf("walk=%v orders dom=%d fut=%d, want 1/1", walk, len(dom.orders), len(ovs.futOrders))
+		}
+		if dom.orders[0].Symbol != "MEME2" || ovs.futOrders[0].Symbol != "MEME" {
+			t.Fatalf("walk=%v symbols upbit=%s binance=%s, want MEME2/MEME", walk, dom.orders[0].Symbol, ovs.futOrders[0].Symbol)
+		}
+	}
+}

@@ -236,12 +236,12 @@ func (cs *CloseService) IsInFlight(pairID string) bool {
 // ClosingFutures 이 앱의 청산이 그 선물 키 (거래소 + 원시 선물 심볼) 를 건드리는 중이거나 끝난 지 60초 안이면 true
 // (청산 알림 안전망이 제 청산에 울리지 않게). 미매칭은 키를 그대로 찾고 (Gate 심볼에 "_" — 쪼개지 않는다),
 // sf "현물거래소_선물거래소_코인" 은 선물 거래소, ff "롱거래소_숏거래소_코인_ff" 는 두 거래소 중 하나 + 코인으로 맞춘다.
-func (cs *CloseService) ClosingFutures(exchange, symbol string) bool {
+func (cs *CloseService) ClosingFutures(exName, symbol string) bool {
 	cs.inFlightMu.Lock()
 	defer cs.inFlightMu.Unlock()
 	now := time.Now()
 	for _, side := range []string{"long", "short"} {
-		id := unmatchedInFlightKey(exchange, "futures", symbol, side)
+		id := unmatchedInFlightKey(exName, "futures", symbol, side)
 		if _, ok := cs.inFlightOps[id]; ok || now.Sub(cs.inFlightEnded[id]) < time.Minute {
 			return true
 		}
@@ -259,7 +259,8 @@ func (cs *CloseService) ClosingFutures(exchange, symbol string) bool {
 	for _, id := range ids {
 		ff := strings.HasSuffix(id, "_ff")
 		p := strings.SplitN(strings.TrimSuffix(id, "_ff"), "_", 3)
-		if !strings.HasPrefix(id, "unmatched_") && len(p) == 3 && p[2] == coin && (p[1] == exchange || ff && p[0] == exchange) {
+		// sf 코인은 현물 거래소 코드 (업비트 MEME2) → 공통 코드로 비교
+		if !strings.HasPrefix(id, "unmatched_") && len(p) == 3 && exchange.ResolveCommonCoin(p[0], p[2]) == coin && (p[1] == exName || ff && p[0] == exName) {
 			return true
 		}
 	}
@@ -372,7 +373,7 @@ func (cs *CloseService) closeHedgedPairLegacy(ctx context.Context, pairID string
 	defer cancel()
 
 	// 선물 심볼 변환 (중앙 레지스트리)
-	futuresCoin, factor := exchange.ResolveFuturesMapping(futuresExName, coin)
+	futuresCoin, factor := exchange.ResolveFuturesMapping(futuresExName, exchange.ResolveCommonCoin(spotExName, coin)) // 현물 coin 은 업비트 MEME2 그대로
 
 	// 해외 선물 포지션 확인
 	ovsPos, err := ovsEx.GetPosition(closeCtx, futuresCoin)
@@ -416,7 +417,7 @@ func (cs *CloseService) closeHedgedPairWalk(
 	if !ok {
 		return "", fmt.Errorf("해외 거래소 %s 연결 안됨", futuresExName)
 	}
-	futuresCoin, factor := exchange.ResolveFuturesMapping(futuresExName, coin)
+	futuresCoin, factor := exchange.ResolveFuturesMapping(futuresExName, exchange.ResolveCommonCoin(spotExName, coin)) // 현물 coin 은 업비트 MEME2 그대로
 	ovsPos, err := ovsEx.GetPosition(closeCtx, futuresCoin)
 	if err != nil {
 		return "", fmt.Errorf("해외 포지션 조회 실패: %w", err)
@@ -1266,7 +1267,7 @@ func (cs *CloseService) GradualCloseHedgedPair(ctx context.Context, pairID strin
 	logKey := fmt.Sprintf("gradual_%s", pairID)
 
 	// 선물 심볼 변환 (중앙 레지스트리)
-	futuresCoin, factor := exchange.ResolveFuturesMapping(futuresExName, coin)
+	futuresCoin, factor := exchange.ResolveFuturesMapping(futuresExName, exchange.ResolveCommonCoin(spotExName, coin)) // 현물 coin 은 업비트 MEME2 그대로
 
 	// 포지션 확인
 	preCtx, preCancel := context.WithTimeout(ctx, 10*time.Second)
@@ -1519,7 +1520,7 @@ func (cs *CloseService) runGradualHedgeClose(ctx context.Context, p gradualHedge
 		if useGate {
 			gapCtx, gapCancel := context.WithTimeout(ctx, 5*time.Second)
 			td, gErr := cs.gapCalc.CalculateGapEligibleVolume(
-				gapCtx, p.spotExName, p.coin, p.futuresExName, p.coin, p.thresholdPct, direction)
+				gapCtx, p.spotExName, p.coin, p.futuresExName, exchange.ResolveCommonCoin(p.spotExName, p.coin), p.thresholdPct, direction)
 			gapCancel()
 			if gErr != nil {
 				writeLog(fmt.Sprintf("[헷지분할] 갭 충족 물량 계산 실패: %v -- 500ms 후 재시도", gErr))

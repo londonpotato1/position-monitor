@@ -678,6 +678,51 @@ func TestLiqCutVoiceSpotScopedToPairedExchange(t *testing.T) {
 	}
 }
 
+// N16e: 같은 선물 키에 빗썸 MEME·업비트 MEME2 (같은 코인, 업비트만 다른 코드) 현물이 짝 — 어느 쪽 쌍을 현물·선물 같이 줄여도 말하지 않는다.
+// 첫 행 코인 (MEME 또는 MEME2) 과 무관해야 한다.
+func TestLiqCutVoicePairedSpotUpbitAlias(t *testing.T) {
+	pair := func(spotEx, coin string, size float64) HedgedPositionPair {
+		p := sfPair("binance", "MEMEUSDT", 150)
+		p.PairID, p.Coin, p.SpotLeg.Exchange = spotEx+"_binance_"+coin, coin, spotEx
+		p.SpotLeg.Size, p.FuturesLeg.Size, p.MatchedSize = size, size, size
+		return p
+	}
+	for _, c := range []struct {
+		cut        string // 같이 줄이는 쌍의 현물 거래소
+		upbitFirst bool
+	}{{"upbit", false}, {"upbit", true}, {"bithumb", false}, {"bithumb", true}} {
+		t.Run(fmt.Sprintf("cut=%s upbitFirst=%v", c.cut, c.upbitFirst), func(t *testing.T) {
+			snap := func(cut float64) HedgedPositionsResponse {
+				bithumb, upbit := 500.0, 500.0
+				if c.cut == "upbit" {
+					upbit = cut
+				} else {
+					bithumb = cut
+				}
+				ps := []HedgedPositionPair{pair("bithumb", "MEME", bithumb), pair("upbit", "MEME2", upbit)}
+				if c.upbitFirst {
+					slices.Reverse(ps)
+				}
+				return HedgedPositionsResponse{Pairs: ps}
+			}
+			h := newLiqTest(t)
+			h.on("binance", "MEMEUSDT")
+			h.snap = snap(500)
+			var seen int
+			h.tick(0)
+			h.newSent(&seen)
+			h.snap = snap(200)
+			h.tick(5 * time.Second)
+			if got := h.spoken(); got != "" {
+				t.Fatalf("joint cut on the %s pair: want no voice, got %q", c.cut, got)
+			}
+			if n := h.newSent(&seen); n != 1 || !strings.Contains(h.last(), "[포지션 급감] binance MEMEUSDT — 1000 → 700 (-30%)") {
+				t.Fatalf("telegram drop line unchanged: %d %q", n, h.sent)
+			}
+		})
+	}
+}
+
 // N16b: 1000x 선물 (1000PEPEUSDT, 현물 단위 = 선물 × 1000) — 현물 감소는 배수를 곱한 선물 감소와 비교한다.
 func TestLiqCutVoicePairedSpotDropScaled(t *testing.T) {
 	snap := func(spot, fut float64) HedgedPositionsResponse { // 현물 spot (현물 단위), 선물 fut 전부 매칭, 남는 현물은 미매칭
