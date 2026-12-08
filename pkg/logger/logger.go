@@ -214,7 +214,7 @@ func Init(level string, logFile string) error {
 	}
 
 	var writers []io.Writer
-	writers = append(writers, consoleWriter)
+	writers = append(writers, consoleWriter, failureWriter{}) // failureWriter: WARN 이상을 UI 실패 로그 탭으로
 
 	// 파일을 못 열어도 콘솔·UI 로거는 초기화하고 에러만 돌려준다
 	var fileErr error

@@ -422,6 +422,16 @@ func (a *App) GetHedgedPositions() (*services.HedgedPositionsResponse, error) {
 	return &resp, nil
 }
 
+// GetFailureLogs API 호출 실패 등 WARN 이상 로그 (최근 발생 순, 같은 실패는 횟수로 묶임)
+func (a *App) GetFailureLogs() []logger.FailureEntry {
+	return logger.GetFailures()
+}
+
+// ClearFailureLogs 실패 로그 비우기
+func (a *App) ClearFailureLogs() {
+	logger.ClearFailures()
+}
+
 // RefreshHedgedPositions 헷지 포지션 강제 새로고침 (프론트엔드용)
 func (a *App) RefreshHedgedPositions() error {
 	if a.posCache == nil {

@@ -8,6 +8,7 @@ import Dashboard from './pages/Dashboard'
 import History from './pages/History'
 import Rules from './pages/Rules'
 import Settings from './pages/Settings'
+import FailureLog from './pages/FailureLog'
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { error: string | null }> {
   state = { error: null as string | null }
@@ -48,6 +49,7 @@ function App() {
             <Route path="/dashboard" element={<Dashboard />} />
             <Route path="/history" element={<History />} />
             <Route path="/rules" element={<Rules />} />
+            <Route path="/failures" element={<FailureLog />} />
             <Route path="/settings" element={<Settings />} />
           </Routes>
         </ErrorBoundary>
