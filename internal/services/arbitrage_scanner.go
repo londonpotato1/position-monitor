@@ -24,8 +24,12 @@ const (
 	bithumbMarketAllURL        = "https://api.bithumb.com/v1/market/all"
 
 	// suspectGapPct 이 값을 넘는 갭은 실제 차익이 아니라 티커 충돌(다른 토큰이 같은 심볼)이나
-	// 데이터 오류일 가능성이 높아 알림/목록에서 제외한다. 거래량 상위 코인에서 25% 갭은 현실적으로 나오지 않는다.
-	suspectGapPct = 25.0
+	// 데이터 오류일 가능성이 높아 알림/목록에서 제외한다. 거래량 상위 코인에서 50% 갭은 현실적으로 나오지 않는다.
+	suspectGapPct = 50.0
+
+	// arbKeepDuration 조건을 벗어난 갭을 목록에 남겨두는 시간. 임계값 근처에서 호가가 흔들려
+	// 목록이 깜빡이는 것을 막는다. 알림 판정(연속 확인/쿨다운)에는 영향 없음.
+	arbKeepDuration = 30 * time.Second
 )
 
 // arbMarket 스캐너가 쓰는 시세/구독 기능. *gap.Manager 가 그대로 만족한다.
@@ -82,6 +86,7 @@ type ArbitrageScanner struct {
 	streaks   map[arbKey]*arbStreak
 	lastAlert map[arbKey]time.Time
 	current   []gap.Opportunity
+	lastSeen  map[arbKey]gap.Opportunity // 마지막으로 조건을 만족한 관측 (스캔 고루틴만 접근)
 }
 
 // NewArbitrageScanner spotExs/futExs 는 시세 WS 가 등록된(연결된) 거래소 이름이다.
@@ -109,6 +114,7 @@ func NewArbitrageScanner(
 		subs:      make(map[arbSub]bool),
 		streaks:   make(map[arbKey]*arbStreak),
 		lastAlert: make(map[arbKey]time.Time),
+		lastSeen:  make(map[arbKey]gap.Opportunity),
 	}
 	s.universe = func(ctx context.Context, n int) ([]string, error) {
 		return FetchBinanceTopCoins(ctx, hc, binanceFuturesTicker24hURL, n)
@@ -305,6 +311,7 @@ func (s *ArbitrageScanner) scan(ctx context.Context) {
 					Rate: rate, L1USDT: l1, Confirmed: st.count, At: now,
 				}
 				found = append(found, opp)
+				s.lastSeen[key] = opp
 
 				if st.count >= confirm && now.Sub(s.lastAlert[key]) >= cooldown {
 					s.lastAlert[key] = now
@@ -319,6 +326,19 @@ func (s *ArbitrageScanner) scan(ctx context.Context) {
 		if !seen[k] {
 			delete(s.streaks, k)
 		}
+	}
+
+	// 조건을 벗어났어도 마지막 관측 후 arbKeepDuration 안이면 stale 로 남겨 목록 깜빡임을 막는다.
+	for k, o := range s.lastSeen {
+		if seen[k] {
+			continue
+		}
+		if now.Sub(o.At) > arbKeepDuration {
+			delete(s.lastSeen, k)
+			continue
+		}
+		o.Stale = true
+		found = append(found, o)
 	}
 
 	sort.Slice(found, func(i, j int) bool { return found[i].GapPct > found[j].GapPct })

@@ -17,6 +17,7 @@ interface Opp {
   rate: number
   l1Usdt: number
   confirmed: number
+  stale?: boolean
   at: string
 }
 
@@ -157,7 +158,7 @@ export default function Arbitrage() {
             </thead>
             <tbody>
               {shown.map(o => (
-                <tr key={`${o.coin}-${o.spotExchange}-${o.futuresExchange}-${o.direction}`}>
+                <tr key={`${o.coin}-${o.spotExchange}-${o.futuresExchange}-${o.direction}`} style={o.stale ? { opacity: 0.45 } : undefined} title={o.stale ? '임계값 아래로 내려감 (30초간 유지 표시)' : undefined}>
                   <td style={{ ...cell, fontWeight: 600 }}>{o.coin}</td>
                   <td style={{ ...cell, color: o.kimchi ? '#d29922' : '#adbac7' }}>{typeLabel(o)}</td>
                   <td style={cell}>{o.spotExchange}</td>

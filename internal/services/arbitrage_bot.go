@@ -82,8 +82,12 @@ func arbReply(get func() *ArbitrageScanner, coin string) notify.BotReply {
 			fmt.Fprintf(&sb, "… 외 %d건 (/arb 코인명 으로 개별 조회)", len(opps)-arbBotMaxRows)
 			break
 		}
-		fmt.Fprintf(&sb, "<b>%s</b> %+.2f%% · %s\n    %s → %s · %s",
-			html.EscapeString(o.Coin), o.GapPct, arbTypeLabel(o),
+		stale := ""
+		if o.Stale {
+			stale = " ⏳" // 임계값 아래로 내려갔지만 유지 시간 안
+		}
+		fmt.Fprintf(&sb, "<b>%s</b> %+.2f%%%s · %s\n    %s → %s · %s",
+			html.EscapeString(o.Coin), o.GapPct, stale, arbTypeLabel(o),
 			html.EscapeString(o.SpotEx), html.EscapeString(o.FutEx), arbActionLabel(o))
 		if o.L1USDT > 0 {
 			fmt.Fprintf(&sb, " · $%.0f", o.L1USDT)

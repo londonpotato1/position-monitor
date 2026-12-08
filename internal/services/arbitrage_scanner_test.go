@@ -143,7 +143,7 @@ func TestScanSkipsThinBook(t *testing.T) {
 // 25% 를 넘는 갭은 티커 충돌/데이터 오류로 보고 제외한다.
 func TestScanSkipsSuspectGap(t *testing.T) {
 	m := &fakeArbMarket{}
-	m.setBook("binance", "ETH", gap.MarketSpot, 150, 150.1, 10, 10) // +50%
+	m.setBook("binance", "ETH", gap.MarketSpot, 160, 160.1, 10, 10) // +60% (상한 50% 초과)
 	m.setBook("bybit", "ETH", gap.MarketFutures, 99.9, 100, 10, 10)
 	s := newTestScanner(m, &recNotifier{}, testCfg())
 	s.scan(context.Background())
@@ -238,5 +238,33 @@ func TestFetchKRWListedCoins(t *testing.T) {
 	}
 	if !got["BTC"] || !got["XRP"] || got["ETH"] {
 		t.Errorf("listed = %v, want BTC and XRP only (KRW markets)", got)
+	}
+}
+
+// 조건을 벗어난 갭은 30초 동안 stale 로 목록에 남고, 그 뒤에 사라진다.
+func TestScanKeepsStaleGapForGracePeriod(t *testing.T) {
+	m := &fakeArbMarket{}
+	m.setBook("binance", "ETH", gap.MarketSpot, 102, 102.1, 10, 10)
+	m.setBook("bybit", "ETH", gap.MarketFutures, 99.9, 100, 10, 10)
+	s := newTestScanner(m, &recNotifier{}, testCfg())
+	now := time.Unix(1000, 0)
+	s.now = func() time.Time { return now }
+
+	s.scan(context.Background())
+	if o := s.Opportunities(); len(o) == 0 || o[0].Stale {
+		t.Fatalf("want fresh gap, got %+v", o)
+	}
+
+	m.setBook("binance", "ETH", gap.MarketSpot, 100, 100.1, 10, 10) // 갭 사라짐
+	now = now.Add(20 * time.Second)
+	s.scan(context.Background())
+	if o := s.Opportunities(); len(o) == 0 || !o[0].Stale {
+		t.Fatalf("want stale gap kept at 20s, got %+v", o)
+	}
+
+	now = now.Add(11 * time.Second) // 마지막 관측 후 31초
+	s.scan(context.Background())
+	if o := s.Opportunities(); len(o) != 0 {
+		t.Fatalf("want gap dropped after 30s, got %+v", o)
 	}
 }

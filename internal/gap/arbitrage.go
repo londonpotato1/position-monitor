@@ -61,5 +61,6 @@ type Opportunity struct {
 	Rate      float64   `json:"rate"`      // KRW/USDT (해외-해외는 1)
 	L1USDT    float64   `json:"l1Usdt"`    // 최우선 호가 양쪽에서 동시에 체결 가능한 규모 (USDT). 오더북 없으면 0
 	Confirmed int       `json:"confirmed"` // 임계값 이상이 연속으로 관측된 스캔 횟수
+	Stale     bool      `json:"stale"`     // 이번 스캔에서는 조건을 벗어났지만 유지 시간 안이라 목록에 남아 있는 건 (At = 마지막 관측 시각)
 	At        time.Time `json:"at"`
 }
