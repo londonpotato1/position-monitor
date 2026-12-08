@@ -1,16 +1,19 @@
 import type { HedgedPositionLeg, HedgedPositionPair } from '../types'
 
-const USDT_BASE_QUANTITY_EXCHANGES = new Set(['binance', 'bybit', 'bitget'])
 const USDT_SYMBOL = /^[A-Z0-9]+USDT$/
+// 수량이 코인 단위인 USDT 선물 거래소와 심볼 형식 (MEXC 는 어댑터가 계약 수를 코인 수로 바꿔 준다).
+const USDT_BASE_QUANTITY_SYMBOLS = new Map<string, RegExp>([
+  ['binance', USDT_SYMBOL], ['bybit', USDT_SYMBOL], ['bitget', USDT_SYMBOL], ['mexc', /^[A-Z0-9]+_USDT$/],
+])
 // 가격(mark/청산가) 표시 가능한 선형 무기한 심볼 형식. OKX/Gate size 는 계약 수라 notional 은 제외.
 const LINEAR_PERP_SYMBOLS = new Map<string, RegExp>([
   ['binance', USDT_SYMBOL], ['bybit', USDT_SYMBOL], ['bitget', USDT_SYMBOL],
   ['okx', /^[A-Z0-9]+-USDT-SWAP$/], ['gate', /^[A-Z0-9]+_USDT$/], ['hyperliquid', /^[A-Z0-9]+$/],
+  ['mexc', /^[A-Z0-9]+_USDT$/],
 ])
 
 function supportsUSDT(leg?: HedgedPositionLeg): leg is HedgedPositionLeg {
-  return !!leg && USDT_BASE_QUANTITY_EXCHANGES.has(leg.exchange.toLowerCase()) &&
-    USDT_SYMBOL.test(leg.symbol.toUpperCase())
+  return !!leg && !!USDT_BASE_QUANTITY_SYMBOLS.get(leg.exchange.toLowerCase())?.test(leg.symbol.toUpperCase())
 }
 
 export function positionNotional(leg?: HedgedPositionLeg): number | null {

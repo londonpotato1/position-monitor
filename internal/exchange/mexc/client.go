@@ -501,24 +501,12 @@ func (c *Client) GetPosition(ctx context.Context, symbol string) (*exchange.Posi
 	if err != nil {
 		return nil, err
 	}
-	var positions []struct {
-		Symbol        string  `json:"symbol"`
-		HoldVol       float64 `json:"holdVol"`
-		OpenAvgPrice  float64 `json:"openAvgPrice"`
-		MarkPrice     float64 `json:"fairPrice"`
-		UnrealisedPnl float64 `json:"unrealisedPnl"`
-		Leverage      int     `json:"leverage"`
-		PositionType  int     `json:"positionType"`
-	}
+	var positions []mexcOpenPosition
 	if err := json.Unmarshal(data, &positions); err != nil {
 		return nil, err
 	}
 	for _, p := range positions {
 		if p.Symbol == symbol && p.HoldVol > 0 {
-			side := "long"
-			if p.PositionType == 2 {
-				side = "short"
-			}
 			// holdVol 은 계약 수 → 코인 수량. 규격을 모르면 틀린 수량을 내보내지 않고 에러.
 			spec, err := c.specs.get(ctx, p.Symbol)
 			if err != nil {
@@ -530,11 +518,7 @@ func (c *Client) GetPosition(ctx context.Context, symbol string) (*exchange.Posi
 					mark = fp[p.Symbol]
 				}
 			}
-			return &exchange.Position{
-				Symbol: p.Symbol, Side: side, Size: spec.contractsToCoins(p.HoldVol),
-				EntryPrice: p.OpenAvgPrice, MarkPrice: mark,
-				UnrealizedPL: p.UnrealisedPnl, Leverage: p.Leverage,
-			}, nil
+			return p.toPosition(spec, mark), nil
 		}
 	}
 	return &exchange.Position{Symbol: symbol}, nil
@@ -545,15 +529,7 @@ func (c *Client) GetAllPositions(ctx context.Context) ([]*exchange.Position, err
 	if err != nil {
 		return nil, err
 	}
-	var positions []struct {
-		Symbol        string  `json:"symbol"`
-		HoldVol       float64 `json:"holdVol"`
-		OpenAvgPrice  float64 `json:"openAvgPrice"`
-		MarkPrice     float64 `json:"fairPrice"`
-		UnrealisedPnl float64 `json:"unrealisedPnl"`
-		Leverage      int     `json:"leverage"`
-		PositionType  int     `json:"positionType"`
-	}
+	var positions []mexcOpenPosition
 	if err := json.Unmarshal(data, &positions); err != nil {
 		return nil, err
 	}
@@ -562,10 +538,6 @@ func (c *Client) GetAllPositions(ctx context.Context) ([]*exchange.Position, err
 	for _, p := range positions {
 		if p.HoldVol <= 0 {
 			continue
-		}
-		side := "long"
-		if p.PositionType == 2 {
-			side = "short"
 		}
 		// holdVol 은 계약 수 → 코인 수량. 규격을 모르면 틀린 수량을 내보내지 않고 조회 전체를 에러로 돌려준다
 		// (호출자가 이 거래소를 "조회 실패" 로 다룬다).
@@ -582,17 +554,51 @@ func (c *Client) GetAllPositions(ctx context.Context) ([]*exchange.Position, err
 			}
 			mark = fair[p.Symbol]
 		}
-		result = append(result, &exchange.Position{
-			Symbol:       p.Symbol,
-			Side:         side,
-			Size:         spec.contractsToCoins(p.HoldVol),
-			EntryPrice:   p.OpenAvgPrice,
-			MarkPrice:    mark,
-			UnrealizedPL: p.UnrealisedPnl,
-			Leverage:     p.Leverage,
-		})
+		result = append(result, p.toPosition(spec, mark))
 	}
 	return result, nil
+}
+
+// mexcOpenPosition open_positions 응답 한 건. 손익 필드명은 `unRealizedPnl` (R 대문자) 이다 —
+// `unrealisedPnl` 로 읽으면 항상 0 이 된다. 마크가격(fairPrice)은 응답에 없어 티커에서 보충한다.
+type mexcOpenPosition struct {
+	Symbol         string   `json:"symbol"`
+	HoldVol        float64  `json:"holdVol"`
+	OpenAvgPrice   float64  `json:"openAvgPrice"`
+	MarkPrice      float64  `json:"fairPrice"`
+	UnrealizedPnl  *float64 `json:"unRealizedPnl"`
+	LiquidatePrice float64  `json:"liquidatePrice"`
+	Leverage       int      `json:"leverage"`
+	PositionType   int      `json:"positionType"`
+}
+
+// toPosition 계약 수 포지션을 코인 수량 Position 으로 변환한다. 손익 필드가 없으면 마크가격으로 직접 계산한다.
+func (p mexcOpenPosition) toPosition(spec contractSpec, mark float64) *exchange.Position {
+	side := "long"
+	if p.PositionType == 2 {
+		side = "short"
+	}
+	size := spec.contractsToCoins(p.HoldVol)
+	pnl := 0.0
+	switch {
+	case p.UnrealizedPnl != nil:
+		pnl = *p.UnrealizedPnl
+	case mark > 0 && p.OpenAvgPrice > 0:
+		pnl = (mark - p.OpenAvgPrice) * size
+		if side == "short" {
+			pnl = -pnl
+		}
+	}
+	pos := &exchange.Position{
+		Symbol: p.Symbol, Side: side, Size: size,
+		EntryPrice: p.OpenAvgPrice, MarkPrice: mark,
+		UnrealizedPL: pnl, Leverage: p.Leverage,
+	}
+	if p.LiquidatePrice > 0 {
+		liq := p.LiquidatePrice
+		pos.LiquidationPrice = &liq
+	}
+	return pos
 }
 
 func (c *Client) GetAllSpotBalances(ctx context.Context) (map[string]*exchange.Balance, error) {
