@@ -86,6 +86,21 @@ type CloseWalk struct {
 	StaleThresholdMs        int     `mapstructure:"stale_threshold_ms" yaml:"stale_threshold_ms"`
 }
 
+// ArbitrageConfig 현물-선물 갭 감지(arbitrage scanner) 설정.
+// 바이낸스 선물 24h 거래대금 상위 코인을 대상으로, 연결된 모든 현물×선물 거래소 조합의 갭을 감시한다.
+// 구독 수가 늘어나므로 기본 off (opt-in).
+type ArbitrageConfig struct {
+	Enabled            bool    `mapstructure:"enabled" yaml:"enabled"`
+	TopN               int     `mapstructure:"top_n" yaml:"top_n"`                               // 바이낸스 거래대금 상위 N 코인
+	MinGapPct          float64 `mapstructure:"min_gap_pct" yaml:"min_gap_pct"`                   // 알림 임계 갭 (%)
+	MinNotionalUSDT    float64 `mapstructure:"min_notional_usdt" yaml:"min_notional_usdt"`       // 최우선 호가 체결 가능 규모 하한 (USDT). 0 = 검사 안 함
+	ScanIntervalSec    int     `mapstructure:"scan_interval_sec" yaml:"scan_interval_sec"`       // 스캔 주기
+	ConfirmScans       int     `mapstructure:"confirm_scans" yaml:"confirm_scans"`               // 임계 이상이 연속 N회 관측돼야 알림 (WS 순간 튐 방지)
+	CooldownMin        int     `mapstructure:"cooldown_min" yaml:"cooldown_min"`                 // 같은 조합 재알림 최소 간격
+	UniverseRefreshMin int     `mapstructure:"universe_refresh_min" yaml:"universe_refresh_min"` // 상위 코인 목록 갱신 주기
+	NotifyTelegram     bool    `mapstructure:"notify_telegram" yaml:"notify_telegram"`
+}
+
 // Config 전체 설정
 type Config struct {
 	// 국내 거래소 설정
@@ -109,6 +124,9 @@ type Config struct {
 
 	// close_walk 청산 호가창 walk 설정 (기본 enabled=false 안전 배포)
 	CloseWalk CloseWalk `mapstructure:"close_walk" yaml:"close_walk"`
+
+	// 현물-선물 갭 감지 (기본 enabled=false)
+	Arbitrage ArbitrageConfig `mapstructure:"arbitrage" yaml:"arbitrage"`
 
 	// 병렬 청산(해외-해외) 동작 제어. 한쪽 실패 시 재시도 롤백.
 	ParallelMarketOrder  bool `mapstructure:"parallel_market_order" yaml:"parallel_market_order"`     // default true
@@ -146,10 +164,26 @@ func DefaultConfig() *Config {
 			ImmediateSlippageCapPct: 0.5,
 			StaleThresholdMs:        2000,
 		},
+		Arbitrage:            defaultArbitrage(),
 		ParallelMarketOrder:  true,
 		MarketOrderTimeoutMs: 5000,
 		RollbackRetries:      2,
 		MaxSlippagePct:       0.3,
+	}
+}
+
+// defaultArbitrage 갭 감지 기본값. enabled 는 false (구독 수 증가 때문에 opt-in).
+func defaultArbitrage() ArbitrageConfig {
+	return ArbitrageConfig{
+		Enabled:            false,
+		TopN:               30,
+		MinGapPct:          1.0,
+		MinNotionalUSDT:    300,
+		ScanIntervalSec:    5,
+		ConfirmScans:       2,
+		CooldownMin:        10,
+		UniverseRefreshMin: 30,
+		NotifyTelegram:     true,
 	}
 }
 
@@ -225,6 +259,16 @@ func LoadConfig(path string) (*Config, error) {
 	v.SetDefault("close_walk.absorption_rate", 40.0)
 	v.SetDefault("close_walk.immediate_slippage_cap_pct", 0.5)
 	v.SetDefault("close_walk.stale_threshold_ms", 2000)
+	ad := defaultArbitrage()
+	v.SetDefault("arbitrage.enabled", ad.Enabled)
+	v.SetDefault("arbitrage.top_n", ad.TopN)
+	v.SetDefault("arbitrage.min_gap_pct", ad.MinGapPct)
+	v.SetDefault("arbitrage.min_notional_usdt", ad.MinNotionalUSDT)
+	v.SetDefault("arbitrage.scan_interval_sec", ad.ScanIntervalSec)
+	v.SetDefault("arbitrage.confirm_scans", ad.ConfirmScans)
+	v.SetDefault("arbitrage.cooldown_min", ad.CooldownMin)
+	v.SetDefault("arbitrage.universe_refresh_min", ad.UniverseRefreshMin)
+	v.SetDefault("arbitrage.notify_telegram", ad.NotifyTelegram)
 
 	// 환경변수 바인딩
 	v.BindEnv("upbit.api_key", "UPBIT_API_KEY")

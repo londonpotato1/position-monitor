@@ -54,6 +54,9 @@ type App struct {
 
 	// Wave G2: 분할청산 작업 등록/상태/제어
 	taskManager *services.TaskManager
+
+	// 현물-선물 갭 감지 (arbitrage.enabled 일 때만 non-nil)
+	arbScanner *services.ArbitrageScanner
 }
 
 // NewApp creates a new App application struct
@@ -331,6 +334,49 @@ func (a *App) startup(ctx context.Context) {
 		a.closeSvc.SetGapCalculator(a.gapCalc)
 		a.closeSvc.SetTaskManager(a.taskManager)
 	}
+
+	// 현물-선물 갭 감지 (opt-in: config.yaml 의 arbitrage.enabled). WS Manager 시작 이후에 구독을 건다.
+	if cfg.Arbitrage.Enabled {
+		a.startArbitrageScanner(ctx)
+	}
+}
+
+// startArbitrageScanner 연결된 거래소만으로 현물×선물 조합을 구성해 갭 스캐너를 시작한다.
+func (a *App) startArbitrageScanner(ctx context.Context) {
+	domestic := map[string]bool{}
+	var spotExs, futExs []string
+	for _, name := range []string{"upbit", "bithumb"} {
+		if _, ok := a.exchangeMgr.GetDomesticExchange(name); ok {
+			spotExs = append(spotExs, name)
+			domestic[name] = true
+		}
+	}
+	for _, name := range []string{"binance", "bybit", "okx", "gate", "bitget"} { // Public WS 클라이언트가 있는 해외 거래소
+		if _, ok := a.exchangeMgr.GetOverseasExchange(name); ok {
+			spotExs = append(spotExs, name)
+			futExs = append(futExs, name)
+		}
+	}
+	if len(spotExs) == 0 || len(futExs) == 0 {
+		a.logger.Warn("arbitrage scanner not started: need at least one spot and one futures exchange connected")
+		return
+	}
+
+	var n interface{ SendAsync(string) }
+	if a.notifier != nil {
+		n = a.notifier
+	}
+	a.arbScanner = services.NewArbitrageScanner(a.cfg.Arbitrage, a.wsManager, a.rateManager, n, spotExs, futExs, domestic, logger.ZeroLogger())
+	a.arbScanner.Start(ctx)
+	a.logger.Info("arbitrage scanner started", "spot", spotExs, "futures", futExs, "topN", a.cfg.Arbitrage.TopN, "minGapPct", a.cfg.Arbitrage.MinGapPct)
+}
+
+// GetArbitrageOpportunities 현재 임계값 이상인 현물-선물 갭 목록 (갭 큰 순). 스캐너가 꺼져 있으면 빈 목록.
+func (a *App) GetArbitrageOpportunities() []gap.Opportunity {
+	if a.arbScanner == nil {
+		return []gap.Opportunity{}
+	}
+	return a.arbScanner.Opportunities()
 }
 
 // shutdown is called when the app is closing

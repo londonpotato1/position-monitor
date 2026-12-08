@@ -66,6 +66,21 @@ close_walk:
   immediate_slippage_cap_pct: 0.5
   stale_threshold_ms: 2000
 
+# ── Spot-futures gap detection (alerts only, never trades) ──
+# Watches the top Binance futures coins by 24h volume across every connected spot x futures
+# exchange pair (incl. Upbit/Bithumb KRW spot vs overseas futures = kimchi premium).
+# Off by default: it opens many extra WebSocket subscriptions.
+arbitrage:
+  enabled: false
+  top_n: 30                 # top N coins by Binance futures 24h quote volume
+  min_gap_pct: 1.0          # alert when the gap (spread-crossing, conservative) is at least this %
+  min_notional_usdt: 300    # ignore gaps whose best-level size is below this (USDT). 0 = no check
+  scan_interval_sec: 5
+  confirm_scans: 2          # gap must hold for N consecutive scans (filters one-tick WS glitches)
+  cooldown_min: 10          # minimum minutes between repeat alerts for the same pair
+  universe_refresh_min: 30  # how often to refresh the top-N coin list
+  notify_telegram: true     # also needs telegram.enabled + bot token/chat id
+
 parallel_market_order: true     # overseas↔overseas pairs: send both legs at once
 market_order_timeout_ms: 5000
 rollback_retries: 2             # retries to revert a one-sided fill
