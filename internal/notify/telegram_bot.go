@@ -80,6 +80,38 @@ func (t *TelegramNotifier) StartBot(ctx context.Context, handler BotHandler) {
 	}()
 }
 
+// SetBotCommands 는 텔레그램 입력창의 "/" 명령 메뉴를 등록한다 (setMyCommands). 알림이 꺼져 있으면 켜질 때까지 재시도한다.
+func (t *TelegramNotifier) SetBotCommands(ctx context.Context, cmds [][2]string) {
+	type cmd struct {
+		Command     string `json:"command"`
+		Description string `json:"description"`
+	}
+	list := make([]cmd, 0, len(cmds))
+	for _, c := range cmds {
+		list = append(list, cmd{c[0], c[1]})
+	}
+	body, _ := json.Marshal(map[string]any{"commands": list})
+	go func() {
+		for ctx.Err() == nil {
+			if t.DisabledReason() == nil {
+				resp, err := t.client.Post(fmt.Sprintf("https://api.telegram.org/bot%s/setMyCommands", t.botToken), "application/json", bytes.NewReader(body))
+				if err == nil {
+					ok := resp.StatusCode == http.StatusOK
+					resp.Body.Close()
+					if ok {
+						return
+					}
+				} else {
+					t.logger.Warn().Err(sanitizeURLError(err)).Msg("[Telegram] setMyCommands 실패")
+				}
+			}
+			if !sleepCtx(ctx, 30*time.Second) {
+				return
+			}
+		}
+	}()
+}
+
 func (t *TelegramNotifier) handleUpdate(u tgUpdate, handler BotHandler) {
 	var chat int64
 	var input string

@@ -42,8 +42,8 @@ func TestHedgeListReply(t *testing.T) {
 			t.Errorf("%q 없음: %s", want, r.HTML)
 		}
 	}
-	if len(r.Buttons) != 1 || len(r.Buttons[0]) != 3 {
-		t.Fatalf("버튼 3개 1행 기대: %+v", r.Buttons)
+	if len(r.Buttons) != 2 || len(r.Buttons[0]) != 3 { // 코인 1행 + 메뉴 행
+		t.Fatalf("코인 버튼 3개 1행 + 메뉴 행 기대: %+v", r.Buttons)
 	}
 	if got := r.Buttons[0][0].Data; got != "h:upbit_bybit_BTC" {
 		t.Errorf("callback data = %q", got)
@@ -63,8 +63,9 @@ func TestHedgeListReply_ButtonRows(t *testing.T) {
 		resp.Pairs = append(resp.Pairs, HedgedPositionPair{PairID: "x_" + c, Coin: c})
 	}
 	r := hedgeListReply(resp)
-	if len(r.Buttons) != 2 || len(r.Buttons[1]) != 1 {
-		t.Fatalf("3+1 배치 기대: %+v", r.Buttons)
+	// 코인 버튼 3+1 배치 뒤에 새로고침/도움말 메뉴 행이 붙는다.
+	if len(r.Buttons) != 3 || len(r.Buttons[0]) != 3 || len(r.Buttons[1]) != 1 || r.Buttons[2][1].Data != botCallbackHelp {
+		t.Fatalf("3+1 + 메뉴 행 배치 기대: %+v", r.Buttons)
 	}
 }
 

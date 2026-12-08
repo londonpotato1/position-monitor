@@ -10,7 +10,27 @@ import (
 	"github.com/londonpotato1/position-monitor/internal/notify"
 )
 
-const hedgeCallbackPrefix = "h:"
+const (
+	hedgeCallbackPrefix = "h:"
+	hedgeCallbackList   = "h:list"
+	botCallbackHelp     = "help"
+)
+
+// botMenuButtons 는 도움말/목록 답장 아래에 붙는 공통 메뉴 버튼.
+func botMenuButtons() [][]notify.BotButton {
+	return [][]notify.BotButton{{
+		{Text: "📋 헷지 포지션", Data: hedgeCallbackList},
+		{Text: "📊 차익 현황", Data: arbCallbackRefresh},
+		{Text: "❓ 도움말", Data: botCallbackHelp},
+	}}
+}
+
+// BotCommandMenu 는 텔레그램 입력창의 "/" 메뉴에 등록할 명령 (명령, 설명).
+var BotCommandMenu = [][2]string{
+	{"hedge", "헷지 포지션 목록"},
+	{"arb", "차익(현물-선물 갭) 현황"},
+	{"help", "사용 가능한 명령 목록"},
+}
 
 // botHelpText 텔레그램 봇이 지원하는 명령 목록. 명령을 추가하면 여기에도 적는다.
 const botHelpText = "<b>사용 가능한 명령</b>\n\n" +
@@ -30,6 +50,12 @@ const botHelpText = "<b>사용 가능한 명령</b>\n\n" +
 func NewHedgeBotHandler(pc *PositionCache) notify.BotHandler {
 	return func(input string) notify.BotReply {
 		input = strings.TrimSpace(input)
+		switch input {
+		case botCallbackHelp:
+			return notify.BotReply{HTML: botHelpText, Buttons: botMenuButtons()}
+		case hedgeCallbackList:
+			return hedgeListReply(pc.Get(context.Background()))
+		}
 		if strings.HasPrefix(input, hedgeCallbackPrefix) {
 			return hedgeDetailReply(pc.Get(context.Background()), strings.TrimPrefix(input, hedgeCallbackPrefix), false)
 		}
@@ -43,7 +69,7 @@ func NewHedgeBotHandler(pc *PositionCache) notify.BotHandler {
 		}
 		switch cmd {
 		case "/start", "/help":
-			return notify.BotReply{HTML: botHelpText}
+			return notify.BotReply{HTML: botHelpText, Buttons: botMenuButtons()}
 		case "/hedge", "/list", "/positions":
 			resp := pc.Get(context.Background())
 			if len(fields) > 1 {
@@ -90,6 +116,7 @@ func hedgeListReply(resp HedgedPositionsResponse) notify.BotReply {
 		sb.WriteString("\n\n")
 	}
 	sb.WriteString("아래 버튼으로 코인별 상세를 확인하세요.")
+	buttons = append(buttons, []notify.BotButton{{Text: "🔄 새로고침", Data: hedgeCallbackList}, {Text: "❓ 도움말", Data: botCallbackHelp}})
 	return notify.BotReply{HTML: sb.String(), Buttons: buttons}
 }
 

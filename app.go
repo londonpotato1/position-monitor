@@ -239,6 +239,7 @@ func (a *App) startup(ctx context.Context) {
 	// 텔레그램 명령 수신 (/hedge → 헷지 목록 + 코인별 상세). 설정된 chat_id 에서 온 입력만 처리
 	hedgeBot := services.NewHedgeBotHandler(a.posCache)
 	arbBot := services.NewArbitrageBotHandler(func() *services.ArbitrageScanner { return a.arbScanner }) // /arb → 차익 갭 현황
+	a.notifier.SetBotCommands(ctx, services.BotCommandMenu)
 	a.notifier.StartBot(ctx, func(input string) notify.BotReply {
 		if r := arbBot(input); r.HTML != "" {
 			return r

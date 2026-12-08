@@ -34,3 +34,13 @@ func TestArbitrageBotHandler(t *testing.T) {
 		t.Fatalf("disabled: %q", r.HTML)
 	}
 }
+
+func TestBotHelpButtons(t *testing.T) {
+	h := NewHedgeBotHandler(nil)
+	for _, in := range []string{"/help", "/start", botCallbackHelp} {
+		r := h(in)
+		if !strings.Contains(r.HTML, "/arb") || len(r.Buttons) == 0 {
+			t.Fatalf("%s: %+v", in, r)
+		}
+	}
+}

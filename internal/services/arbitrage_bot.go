@@ -62,7 +62,7 @@ func arbReply(get func() *ArbitrageScanner, coin string) notify.BotReply {
 		}
 		opps = f
 	}
-	buttons := [][]notify.BotButton{{{Text: "🔄 새로고침", Data: arbCallbackRefresh}}}
+	buttons := [][]notify.BotButton{{{Text: "🔄 새로고침", Data: arbCallbackRefresh}, {Text: "📋 헷지 포지션", Data: hedgeCallbackList}, {Text: "❓ 도움말", Data: botCallbackHelp}}}
 	if len(opps) == 0 {
 		msg := "임계값 이상의 갭이 없습니다."
 		if coin != "" {
