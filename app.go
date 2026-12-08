@@ -236,6 +236,9 @@ func (a *App) startup(ctx context.Context) {
 	// TelegramNotifier 초기화 — 마스터 스위치를 시작 시점부터 반영 (생성자가 실효 상태/사유를 로그)
 	a.notifier = notify.NewTelegramNotifier(cfg.Telegram.BotToken, cfg.Telegram.ChatID, cfg.Telegram.Enabled, zlog)
 
+	// 텔레그램 명령 수신 (/hedge → 헷지 목록 + 코인별 상세). 설정된 chat_id 에서 온 입력만 처리
+	a.notifier.StartBot(ctx, services.NewHedgeBotHandler(a.posCache))
+
 	// CloseService 에 notifier + config 주입 (rollback 알림 + 병렬 파라미터용)
 	if a.closeSvc != nil {
 		a.closeSvc.SetNotifier(a.notifier)
