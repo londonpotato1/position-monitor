@@ -20,6 +20,19 @@ export function positionNotional(leg?: HedgedPositionLeg): number | null {
   return Number.isFinite(value) && value > 0 ? value : null
 }
 
+// "소액" 기준: 수량이 아니라 달러 가치. 가치를 모르면(null) 소액으로 취급하지 않는다.
+export const SMALL_VALUE_USD = 1.0
+
+export function legValueUsd(leg?: HedgedPositionLeg): number | null {
+  if (!leg) return null
+  if (leg.marketType === 'spot') return leg.valueUsd && leg.valueUsd > 0 ? leg.valueUsd : null
+  return positionNotional(leg)
+}
+
+export function isSmallValue(value: number | null): boolean {
+  return value !== null && value < SMALL_VALUE_USD
+}
+
 export function totalPositionNotional(pairs: HedgedPositionPair[]): number | null {
   let total = 0
   for (const pair of pairs) {

@@ -9,10 +9,8 @@ import { getExchangeColor } from './ExchangeBadge'
 import { ALERT_ERROR_STYLE } from './HedgePairTable'
 import PnLDisplay from './PnLDisplay'
 import CloseModal from './CloseModal'
-import { formatQty, formatNotional, positionNotional } from './positionDisplay'
+import { formatQty, formatNotional, positionNotional, legValueUsd, isSmallValue } from './positionDisplay'
 import { GetExchangeStatuses } from '../../wailsjs/go/main/App'
-
-const SMALL_THRESHOLD = 1.0
 
 type USortKey = 'exchange' | 'marketType' | 'symbol' | 'side' | 'size' | 'notional' | 'pnl'
 type USortDir = 'asc' | 'desc'
@@ -116,7 +114,7 @@ export default function UnmatchedTable({ unmatched }: Props) {
   }
   const beforeSmall = filtered.length
   if (hideSmallUnmatched) {
-    filtered = filtered.filter(u => u.size >= SMALL_THRESHOLD)
+    filtered = filtered.filter(u => !isSmallValue(legValueUsd(u)))
   }
   const hiddenCount = beforeSmall - filtered.length
 

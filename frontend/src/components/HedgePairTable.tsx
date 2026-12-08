@@ -8,10 +8,8 @@ import { usePositionStore } from '../stores/positionStore'
 import ExchangeBadge, { getExchangeColor } from './ExchangeBadge'
 import PnLDisplay from './PnLDisplay'
 import CloseModal from './CloseModal'
-import { positionNotional, totalPositionNotional, formatNotional, formatPositionPrice, formatQty } from './positionDisplay'
+import { positionNotional, totalPositionNotional, formatNotional, formatPositionPrice, formatQty, legValueUsd, isSmallValue } from './positionDisplay'
 
-const SMALL_QTY_THRESHOLD = 1.0
-const EXEMPT_COINS = new Set(['BTC', 'ETH'])
 export const ALERT_ERROR_STYLE = {
   backgroundColor: '#3d1a1a', color: '#f85149',
   borderLeft: '1px solid #30363d', borderRight: '1px solid #30363d', borderBottom: '1px solid #6b1f1f',
@@ -59,7 +57,7 @@ export default function HedgePairTable({ pairs }: Props) {
   const sfPairs = pairs.filter(p => p.pairType !== 'futures_futures')
   const allCount = sfPairs.length
   const afterSmall = hideSmallPairs
-    ? sfPairs.filter(p => EXEMPT_COINS.has(p.coin.toUpperCase()) || p.matchedSize >= SMALL_QTY_THRESHOLD)
+    ? sfPairs.filter(p => !isSmallValue(legValueUsd(p.spotLeg ?? p.longLeg) ?? legValueUsd(p.futuresLeg ?? p.shortLeg)))
     : sfPairs
   const hiddenCount = allCount - afterSmall.length
 

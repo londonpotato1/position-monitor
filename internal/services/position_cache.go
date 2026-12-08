@@ -45,6 +45,8 @@ type HedgedPositionLeg struct {
 	PnL              float64  `json:"pnl"`
 	Leverage         int      `json:"leverage"`
 	TradFi           bool     `json:"tradFi,omitempty"`
+	// ValueUSD 현물 레그의 달러 가치 (수량 × USD 가격). 0 = 가격을 모름 (UI 는 소액으로 취급하지 않는다).
+	ValueUSD float64 `json:"valueUsd,omitempty"`
 }
 
 // HedgedPositionPair 매칭된 헷지 포지션 쌍
@@ -88,6 +90,9 @@ type PositionCache struct {
 	refreshInterval time.Duration
 	logger          zerolog.Logger
 	wsManager       *gap.Manager // WS 구독 관리 (nil 허용)
+
+	priceMu    sync.Mutex                // priceCache 보호. pc.mu 안에서 잡아도 된다 (반대 순서 금지)
+	priceCache map[string]usdPriceEntry // key: 거래소|COIN → 현물 USD 가격 (position_value.go)
 }
 
 // SetWSManager WS Manager 주입. nil-safe.
@@ -250,6 +255,9 @@ func (pc *PositionCache) rebuild(ctx context.Context, full bool, only string) {
 	}()
 	wg.Wait()
 
+	// 현물 USD 가격 (소액 판단용) — 네트워크 호출이라 pc.mu 밖에서, 캐시에 없는 것만
+	pc.refreshSpotPrices(ctx, append(append([]spotHolding{}, domesticSpots...), overseasSpots...))
+
 	// 거래소별로 나눈다 — 조회했지만 아무것도 없는(미연결 포함) 거래소도 빈 항목으로 옛 데이터를 지운다
 	got := make(map[string]*exchangeRaw, len(names))
 	for _, name := range names {
@@ -305,6 +313,7 @@ func (pc *PositionCache) rebuild(ctx context.Context, full bool, only string) {
 	// 5. 쌍 매칭
 	resp := pc.matchPairs(spots, futures)
 	resp.FailedExchanges = allFailed
+	pc.fillSpotValues(&resp)
 	if full {
 		pc.lastRefresh = time.Now()
 	} else {

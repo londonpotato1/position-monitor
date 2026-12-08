@@ -16,6 +16,7 @@ export interface HedgedPositionLeg {
   pnl: number
   leverage: number
   tradFi?: boolean
+  valueUsd?: number // 현물 레그의 달러 가치. 없거나 0 = 가격을 모름
 }
 
 export interface HedgedPositionPair {
