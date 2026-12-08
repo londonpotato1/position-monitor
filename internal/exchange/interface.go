@@ -98,6 +98,8 @@ type Balance struct {
 	Free     float64 // 사용 가능
 	Used     float64 // 사용 중 (주문)
 	Total    float64 // 총 잔고
+	// AvgBuyPrice 거래소가 계산한 평균 매수가 (국내 거래소는 KRW). 0 = 모름/미제공 (외부 입금분 등).
+	AvgBuyPrice float64
 }
 
 // TimeInForce 정책:

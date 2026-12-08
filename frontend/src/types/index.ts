@@ -17,6 +17,7 @@ export interface HedgedPositionLeg {
   leverage: number
   tradFi?: boolean
   valueUsd?: number // 현물 레그의 달러 가치. 없거나 0 = 가격을 모름
+  spotPnlUsd?: number | null // 국내 현물 레그의 미실현 손익(USD). 없음 = 평균 매수가 등을 몰라 계산 불가
 }
 
 export interface HedgedPositionPair {

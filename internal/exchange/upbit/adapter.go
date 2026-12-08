@@ -193,11 +193,13 @@ func (a *Adapter) GetAllBalances(ctx context.Context) (map[string]*exchange.Bala
 		if err != nil {
 			log.Printf("[WARN] Upbit ParseFloat failed for locked %q (currency=%s): %v", acc.Locked, acc.Currency, err)
 		}
+		avgBuy, _ := strconv.ParseFloat(acc.AvgBuyPrice, 64) // 비어 있으면 0 (= 모름)
 		balances[acc.Currency] = &exchange.Balance{
-			Currency: acc.Currency,
-			Free:     balance,
-			Used:     locked,
-			Total:    balance + locked,
+			Currency:    acc.Currency,
+			Free:        balance,
+			Used:        locked,
+			Total:       balance + locked,
+			AvgBuyPrice: avgBuy,
 		}
 	}
 

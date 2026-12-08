@@ -15,7 +15,17 @@ export const ALERT_ERROR_STYLE = {
   borderLeft: '1px solid #30363d', borderRight: '1px solid #30363d', borderBottom: '1px solid #6b1f1f',
 }
 
-type SortKey = 'coin' | 'spotExchange' | 'size' | 'futuresExchange' | 'direction' | 'matchedSize' | 'pnl' | 'notional'
+type SortKey = 'coin' | 'spotExchange' | 'size' | 'futuresExchange' | 'direction' | 'matchedSize' | 'pnl' | 'spotPnl' | 'totalPnl' | 'notional'
+
+// 현물 PnL (국내 현물만, 모르면 null) 과 현물+선물 합계 (현물 PnL 을 모르면 null)
+function spotPnlOf(p: HedgedPositionPair): number | null {
+  const v = (p.spotLeg ?? p.longLeg)?.spotPnlUsd
+  return typeof v === 'number' && Number.isFinite(v) ? v : null
+}
+function totalPnlOf(p: HedgedPositionPair): number | null {
+  const s = spotPnlOf(p)
+  return s === null ? null : s + (p.futuresPnl ?? 0)
+}
 type SortDir = 'asc' | 'desc'
 
 function getSortValue(p: HedgedPositionPair, key: SortKey): string | number | null {
@@ -27,6 +37,8 @@ function getSortValue(p: HedgedPositionPair, key: SortKey): string | number | nu
     case 'direction': return p.direction
     case 'matchedSize': return p.matchedSize
     case 'pnl': return p.futuresPnl ?? 0
+    case 'spotPnl': return spotPnlOf(p)
+    case 'totalPnl': return totalPnlOf(p)
     case 'notional': return positionNotional(p.futuresLeg ?? p.shortLeg)
     default: return 0
   }
@@ -50,7 +62,7 @@ export default function HedgePairTable({ pairs }: Props) {
       setSortDir(sortDir === 'asc' ? 'desc' : 'asc')
     } else {
       setSortKey(key)
-      setSortDir(key === 'pnl' || key === 'matchedSize' || key === 'size' || key === 'notional' ? 'desc' : 'asc')
+      setSortDir(key === 'pnl' || key === 'spotPnl' || key === 'totalPnl' || key === 'matchedSize' || key === 'size' || key === 'notional' ? 'desc' : 'asc')
     }
   }
 
@@ -74,6 +86,11 @@ export default function HedgePairTable({ pairs }: Props) {
 
   const totalNotional = totalPositionNotional(sfPairs)
   const totalPnl = sfPairs.reduce((sum, p) => sum + (p.futuresPnl ?? 0), 0)
+  // 합계는 현물 PnL 을 아는 쌍만 (모르는 쌍은 제외하고 개수를 표시)
+  const knownPairs = sfPairs.filter(p => totalPnlOf(p) !== null)
+  const sumSpotPnl = knownPairs.reduce((sum, p) => sum + (spotPnlOf(p) ?? 0), 0)
+  const sumTotalPnl = knownPairs.reduce((sum, p) => sum + (totalPnlOf(p) ?? 0), 0)
+  const unknownPnlCount = sfPairs.length - knownPairs.length
 
   // 알림 키 = 선물 거래소 + 원시 선물 심볼. 같은 키의 행은 같은 상태를 보이고 함께 토글된다.
   const watchByKey = new Map((liqAlert?.keys ?? []).map(k => [`${k.exchange} ${k.symbol}`, k.watch]))
@@ -163,6 +180,17 @@ export default function HedgePairTable({ pairs }: Props) {
           선물 PnL: <PnLDisplay value={totalPnl} />
         </span>
 
+        {knownPairs.length > 0 && (
+          <span
+            className="mr-2 font-mono text-xs whitespace-nowrap"
+            style={{ color: '#768390' }}
+            title="현물 PnL = (현재가 − 거래소 평균 매수가) × 수량, 원화 손익을 현재 USDT/KRW 로 환산. 펀딩비·수수료 제외."
+          >
+            현물 PnL: <PnLDisplay value={sumSpotPnl} /> · 합계: <PnLDisplay value={sumTotalPnl} />
+            {unknownPnlCount > 0 && <span style={{ color: '#d29922' }}> ({unknownPnlCount}쌍 제외)</span>}
+          </span>
+        )}
+
         <span className="mr-2 font-mono text-xs whitespace-nowrap" style={{ color: '#adbac7' }}>
           포지션 규모: {formatNotional(totalNotional)} USDT
         </span>
@@ -225,6 +253,8 @@ export default function HedgePairTable({ pairs }: Props) {
                   ['direction', '방향', 'text-center'],
                   ['matchedSize', '매칭수량', 'text-right'],
                   ['pnl', '선물PnL', 'text-right'],
+                  ['spotPnl', '현물PnL', 'text-right'],
+                  ['totalPnl', '합계PnL', 'text-right'],
                   ['notional', '포지션 규모 (USDT)', 'text-right'],
                 ] as [SortKey, string, string][]).map(([key, label, align]) => (
                   <React.Fragment key={key}>
@@ -293,6 +323,12 @@ export default function HedgePairTable({ pairs }: Props) {
                     </td>
                     <td className="px-3 py-2 text-right">
                       <PnLDisplay value={p.futuresPnl ?? 0} />
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      {spotPnlOf(p) === null ? <span style={{ color: '#484f58' }}>—</span> : <PnLDisplay value={spotPnlOf(p) as number} />}
+                    </td>
+                    <td className="px-3 py-2 text-right font-semibold">
+                      {totalPnlOf(p) === null ? <span style={{ color: '#484f58' }}>—</span> : <PnLDisplay value={totalPnlOf(p) as number} />}
                     </td>
                     <td className="px-3 py-2 text-right font-mono whitespace-nowrap" style={{ color: '#adbac7' }}>
                       {formatNotional(positionNotional(leg2))}

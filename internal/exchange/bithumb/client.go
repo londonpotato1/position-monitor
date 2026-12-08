@@ -374,6 +374,8 @@ func (c *Client) GetAllBalances(ctx context.Context) (map[string]*exchange.Balan
 		Currency string `json:"currency"`
 		Balance  string `json:"balance"`
 		Locked   string `json:"locked"`
+
+		AvgBuyPrice string `json:"avg_buy_price"`
 	}
 
 	if err := json.Unmarshal(body, &accounts); err != nil {
@@ -394,11 +396,13 @@ func (c *Client) GetAllBalances(ctx context.Context) (map[string]*exchange.Balan
 		// Bithumb 티커 정규화 (WAXL → AXL) + 원본 currency 키도 보존
 		standard := NormalizeBithumbSymbol(currency)
 
+		avgBuy, _ := strconv.ParseFloat(acc.AvgBuyPrice, 64) // 비어 있으면 0 (= 모름)
 		bal := &exchange.Balance{
-			Currency: standard,
-			Free:     balance,
-			Used:     locked,
-			Total:    balance + locked,
+			Currency:    standard,
+			Free:        balance,
+			Used:        locked,
+			Total:       balance + locked,
+			AvgBuyPrice: avgBuy,
 		}
 		result[standard] = bal
 		if standard != currency {

@@ -47,6 +47,9 @@ type HedgedPositionLeg struct {
 	TradFi           bool     `json:"tradFi,omitempty"`
 	// ValueUSD 현물 레그의 달러 가치 (수량 × USD 가격). 0 = 가격을 모름 (UI 는 소액으로 취급하지 않는다).
 	ValueUSD float64 `json:"valueUsd,omitempty"`
+	// SpotPnlUSD 국내 현물 레그의 미실현 손익 (USD) = (현재가 − 평균 매수가) × 수량 ÷ USDT/KRW.
+	// nil = 모름 (평균 매수가 없음, 해외 현물, 가격 조회 실패). 0 과 구분하려고 포인터.
+	SpotPnlUSD *float64 `json:"spotPnlUsd,omitempty"`
 }
 
 // HedgedPositionPair 매칭된 헷지 포지션 쌍
@@ -93,6 +96,7 @@ type PositionCache struct {
 
 	priceMu    sync.Mutex                // priceCache 보호. pc.mu 안에서 잡아도 된다 (반대 순서 금지)
 	priceCache map[string]usdPriceEntry // key: 거래소|COIN → 현물 USD 가격 (position_value.go)
+	avgBuyKRW  map[string]float64       // key: 거래소|COIN → 국내 현물 평균 매수가 (수집할 때마다 갱신)
 }
 
 // SetWSManager WS Manager 주입. nil-safe.
@@ -188,6 +192,7 @@ type spotHolding struct {
 	free       float64
 	total      float64
 	isDomestic bool // true=국내 거래소(업비트/빗썸). 매칭은 국내/해외 모두 Total 기준.
+	avgBuyKRW  float64 // 국내 현물의 거래소 평균 매수가 (KRW). 0 = 모름
 }
 
 // futuresPos 해외 선물 포지션 정보
@@ -382,6 +387,7 @@ func (pc *PositionCache) collectDomesticSpots(ctx context.Context, names []strin
 					free:       bal.Free,
 					total:      bal.Total,
 					isDomestic: true,
+					avgBuyKRW:  bal.AvgBuyPrice,
 				})
 			}
 			ch <- result{spots: spots}
