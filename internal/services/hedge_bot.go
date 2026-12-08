@@ -12,6 +12,16 @@ import (
 
 const hedgeCallbackPrefix = "h:"
 
+// botHelpText 텔레그램 봇이 지원하는 명령 목록. 명령을 추가하면 여기에도 적는다.
+const botHelpText = "<b>사용 가능한 명령</b>\n\n" +
+	"<b>헷지 포지션</b>\n" +
+	"/hedge — 헷지 포지션 목록 (코인별 상세 버튼)\n" +
+	"/hedge BTC — 해당 코인 쌍 상세\n\n" +
+	"<b>차익 (현물-선물 갭)</b>\n" +
+	"/arb — 임계값 이상 갭 현황 (새로고침 버튼)\n" +
+	"/arb BTC — 해당 코인 갭만\n\n" +
+	"/help — 이 목록"
+
 // NewHedgeBotHandler 는 텔레그램 명령을 헷지 포지션 조회로 연결한다.
 //
 //	/hedge, /list, /positions → 쌍 목록 (코인별 상세 버튼 포함)
@@ -33,7 +43,7 @@ func NewHedgeBotHandler(pc *PositionCache) notify.BotHandler {
 		}
 		switch cmd {
 		case "/start", "/help":
-			return notify.BotReply{HTML: "/hedge — 헷지 포지션 목록\n/hedge BTC — 코인별 상세"}
+			return notify.BotReply{HTML: botHelpText}
 		case "/hedge", "/list", "/positions":
 			resp := pc.Get(context.Background())
 			if len(fields) > 1 {
