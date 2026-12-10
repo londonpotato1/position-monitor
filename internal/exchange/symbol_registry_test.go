@@ -33,10 +33,28 @@ func TestResolveCommonCoin(t *testing.T) {
 		{"upbit", "MEME2", "MEME"}, {"upbit", "UP2", "UP2"}, {"upbit", "MET2", "MET2"}, {"upbit", "AMP2", "AMP2"},
 		{"upbit", "MEME", "MEME"}, {"upbit", "BTC", "BTC"},
 		{"bithumb", "MEME2", "MEME2"}, {"binance", "MEME2", "MEME2"}, {"binance", "UP2", "UP2"},
+		// Gensyn: 바이낸스·Gate 현물 AIGENSYN → 공통 AI. 두 곳의 현물 AI 는 Sleepless AI 라 어떤 선물에도 없는 코드로
+		{"binance", "AIGENSYN", "AI"}, {"gate", "AIGENSYN", "AI"},
+		{"binance", "AI", "SLEEPLESSAI"}, {"gate", "AI", "SLEEPLESSAI"},
+		{"upbit", "AI", "AI"}, {"bithumb", "AI", "AI"}, {"okx", "AI", "AI"}, {"bitget", "AI", "AI"},
 	} {
 		if got := ResolveCommonCoin(tc.ex, tc.coin); got != tc.want {
 			t.Errorf("ResolveCommonCoin(%s, %s) = %s, want %s", tc.ex, tc.coin, got, tc.want)
 		}
+	}
+}
+
+// Gensyn 짝의 선물 base: 현물 코드 → 공통 AI → 선물 거래소 계약 (바이낸스·Gate·바이빗 AIGENSYN, OKX AI)
+func TestResolveGensynFuturesBase(t *testing.T) {
+	for _, spot := range [][2]string{{"upbit", "AI"}, {"okx", "AI"}, {"binance", "AIGENSYN"}, {"gate", "AIGENSYN"}} {
+		for futEx, want := range map[string]string{"binance": "AIGENSYN", "gate": "AIGENSYN", "bybit": "AIGENSYN", "okx": "AI"} {
+			if base, factor := ResolveFuturesMapping(futEx, ResolveCommonCoin(spot[0], spot[1])); base != want || factor != 1 {
+				t.Errorf("%s %s → %s futures (%s, %v), want (%s, 1)", spot[0], spot[1], futEx, base, factor, want)
+			}
+		}
+	}
+	if spot, factor := ResolveSpotSymbol("AIGENSYN"); spot != "AI" || factor != 1 {
+		t.Errorf("reverse AIGENSYN → (%s, %v), want (AI, 1)", spot, factor)
 	}
 }
 

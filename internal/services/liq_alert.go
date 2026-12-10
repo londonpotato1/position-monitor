@@ -420,7 +420,7 @@ func (s *LiqAlertService) Forced(exchange, symbol, side, kind string, at time.Ti
 	s.forcedMu.Unlock()
 
 	select {
-	case s.voice <- []voiceItem{{tone: "crit", side: side, coin: voiceCoin(symbol, false), sentence: kind, plays: 5, lead: voiceSiren}}:
+	case s.voice <- []voiceItem{{tone: "crit", side: side, coin: voiceCoin(exchange, symbol, false), sentence: kind, plays: 5, lead: voiceSiren}}:
 	default:
 		s.logger.Warn().Str("exchange", exchange).Str("symbol", symbol).Str("kind", kind).Msg("음성 대기열 가득 — 버림")
 	}
@@ -716,7 +716,7 @@ func (s *LiqAlertService) evaluate(stop <-chan struct{}) {
 			ks.vSpot, ks.vSpotEx, ks.vSpotAt = nextSpot, nextEx, nextAt
 		}
 		if l := legOf[k]; l != nil { // 다음 안내의 이름 — 이번 안내는 저장된 값으로 말했다
-			ks.side, ks.coin = "short", voiceCoin(k.symbol, l.TradFi)
+			ks.side, ks.coin = "short", voiceCoin(k.exchange, k.symbol, l.TradFi)
 			if l.Side == "long" {
 				ks.side = "long"
 			}
@@ -902,7 +902,7 @@ func (s *LiqAlertService) judge(k liqKey, ks *liqState, tg liqTarget, snapAt, no
 		}
 	}
 	if len(voice) > 0 {
-		side, coin := "short", voiceCoin(leg.Symbol, leg.TradFi)
+		side, coin := "short", voiceCoin(leg.Exchange, leg.Symbol, leg.TradFi)
 		if dir < 0 {
 			side = "long"
 		}
@@ -915,10 +915,13 @@ func (s *LiqAlertService) judge(k liqKey, ks *liqState, tg liqTarget, snapAt, no
 
 // voiceCoin 이름 녹음의 코인 (judge, Forced): matchPairs 와 같은 순서 (TradFi 예외는 정규화 전 코인으로 확인).
 // 파일 경로에 쓰이므로 글자·숫자만, 아니면 "" (이름 없는 녹음).
-func voiceCoin(symbol string, tradFi bool) string {
+func voiceCoin(ex, symbol string, tradFi bool) string {
 	coin := extractCoin(symbol)
 	if tradFi && !tradFiExempt[coin] {
 		return "" // TradFi 는 같은 티커 암호화폐 이름으로 말하지 않는다
+	}
+	if exchange.ResolveFuturesSymbol(ex, coin) != coin {
+		return "" // 레지스트리가 이 거래소에서 다른 계약으로 바꾸는 코인 (Gate AI_USDT ≠ Gensyn) — matchPairs remapped 와 같다
 	}
 	coin, _ = normalize1000x(coin)
 	if strings.ContainsFunc(coin, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {

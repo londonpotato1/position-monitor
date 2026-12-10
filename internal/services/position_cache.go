@@ -314,20 +314,28 @@ func (pc *PositionCache) rebuild(ctx context.Context, full bool, only string) {
 	pc.mu.Unlock()
 
 	// 6. 매칭된 쌍 WS 구독 요청 (refcount 기반 — 중복 구독은 내부에서 무시)
+	// 선물 키: 이름만 바뀐 계약(factor 1, 예: Gate AI→AIGENSYN)은 실제 base. 1000x 는 갭 계산이 배율 보정 없이
+	// 가격을 비교하므로 공통 코드 그대로. 분할 청산 갭 게이트(close_service)도 같은 키로 조회한다.
 	if pc.wsManager != nil {
 		for _, pair := range resp.Pairs {
 			switch pair.PairType {
 			case "spot_futures":
 				futCoin := exchange.ResolveCommonCoin(pair.SpotLeg.Exchange, pair.Coin) // 업비트 MEME2 짝의 선물 시세는 MEME
+				if base, factor := exchange.ResolveFuturesMapping(pair.FuturesLeg.Exchange, futCoin); factor == 1 {
+					futCoin = base
+				}
 				if err := pc.wsManager.SubscribeForPair(pair.SpotLeg.Exchange, pair.Coin, pair.FuturesLeg.Exchange, futCoin); err != nil {
 					pc.logger.Warn().Err(err).Str("coin", pair.Coin).Msg("WS SubscribeForPair 실패")
 				}
 			case "futures_futures":
-				if err := pc.wsManager.Subscribe(pair.LongLeg.Exchange, pair.Coin, gap.MarketFutures); err != nil {
-					pc.logger.Warn().Err(err).Str("coin", pair.Coin).Str("exchange", pair.LongLeg.Exchange).Msg("WS Subscribe (long leg) 실패")
-				}
-				if err := pc.wsManager.Subscribe(pair.ShortLeg.Exchange, pair.Coin, gap.MarketFutures); err != nil {
-					pc.logger.Warn().Err(err).Str("coin", pair.Coin).Str("exchange", pair.ShortLeg.Exchange).Msg("WS Subscribe (short leg) 실패")
+				for _, leg := range []*HedgedPositionLeg{pair.LongLeg, pair.ShortLeg} {
+					futCoin := pair.Coin
+					if base, factor := exchange.ResolveFuturesMapping(leg.Exchange, futCoin); factor == 1 {
+						futCoin = base
+					}
+					if err := pc.wsManager.Subscribe(leg.Exchange, futCoin, gap.MarketFutures); err != nil {
+						pc.logger.Warn().Err(err).Str("coin", futCoin).Str("exchange", leg.Exchange).Str("side", leg.Side).Msg("WS Subscribe (선선 다리) 실패")
+					}
 				}
 			}
 		}
@@ -554,7 +562,7 @@ func (pc *PositionCache) matchPairs(spots []spotHolding, futures []futuresPos) H
 		factor  float64 // 1000x 보정 계수
 		domCoin string  // 국내 매칭용 코인명
 		tradFi  bool    // 비암호 선물 (tradFiExempt 제외) — 같은 티커 암호화폐와 짝짓지 않음
-		// 레지스트리가 다른 계약으로 바꾸는 TradFi(예: 바이낸스 CAT→1000CAT) — 청산이 엉뚱한 계약을 노리므로 짝짓지 않음
+		// 레지스트리가 이 거래소에서 다른 계약으로 바꾸는 코인(예: 바이낸스 CAT 주식→1000CAT, Gate AI→AIGENSYN) — 청산이 엉뚱한 계약을 노리므로 짝짓지 않음
 		remapped bool
 	}
 
@@ -572,7 +580,7 @@ func (pc *PositionCache) matchPairs(spots []spotHolding, futures []futuresPos) H
 			domCoin: domCoin,
 			tradFi:  tradFi,
 
-			remapped: tradFi && exchange.ResolveFuturesSymbol(f.exchange, f.coin) != f.coin,
+			remapped: exchange.ResolveFuturesSymbol(f.exchange, f.coin) != f.coin,
 		})
 	}
 
@@ -600,8 +608,8 @@ func (pc *PositionCache) matchPairs(spots []spotHolding, futures []futuresPos) H
 		var sameCoinSide string
 		var sameCoinExchange string
 		for i, fe := range futureEntries {
-			if fe.tradFi {
-				continue // 비암호 선물은 현물과 짝짓지 않음
+			if fe.tradFi || fe.remapped {
+				continue // 비암호 선물·레지스트리가 다른 계약으로 바꾸는 선물은 현물과 짝짓지 않음
 			}
 			if !strings.EqualFold(commonCoin, fe.domCoin) {
 				continue

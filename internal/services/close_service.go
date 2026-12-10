@@ -259,8 +259,15 @@ func (cs *CloseService) ClosingFutures(exName, symbol string) bool {
 	for _, id := range ids {
 		ff := strings.HasSuffix(id, "_ff")
 		p := strings.SplitN(strings.TrimSuffix(id, "_ff"), "_", 3)
-		// sf 코인은 현물 거래소 코드 (업비트 MEME2) → 공통 코드로 비교
-		if !strings.HasPrefix(id, "unmatched_") && len(p) == 3 && exchange.ResolveCommonCoin(p[0], p[2]) == coin && (p[1] == exName || ff && p[0] == exName) {
+		if len(p) != 3 {
+			continue
+		}
+		// sf 코인은 현물 거래소 코드 (업비트 MEME2) → 공통 코드로 비교. ff 코인은 이미 공통 코드 (p[0] 은 롱 선물 거래소)
+		c := p[2]
+		if !ff {
+			c = exchange.ResolveCommonCoin(p[0], p[2])
+		}
+		if !strings.HasPrefix(id, "unmatched_") && c == coin && (p[1] == exName || ff && p[0] == exName) {
 			return true
 		}
 	}
@@ -1518,9 +1525,14 @@ func (cs *CloseService) runGradualHedgeClose(ctx context.Context, p gradualHedge
 		// EligibleQty>0 이면 해당 값을 chunk 상한으로 사용 (아래 오더북 walk 단계에서 cap).
 		var eligibleCap float64 // 0 = gate 미사용 (close_spot_short 등) 또는 미적용
 		if useGate {
+			// 선물 키는 WS 구독(position_cache)과 같다: 이름만 바뀐 계약(factor 1)은 실제 base, 1000x 는 공통 코드 그대로
+			futKey := exchange.ResolveCommonCoin(p.spotExName, p.coin)
+			if p.factor == 1 {
+				futKey = p.futuresCoin
+			}
 			gapCtx, gapCancel := context.WithTimeout(ctx, 5*time.Second)
 			td, gErr := cs.gapCalc.CalculateGapEligibleVolume(
-				gapCtx, p.spotExName, p.coin, p.futuresExName, exchange.ResolveCommonCoin(p.spotExName, p.coin), p.thresholdPct, direction)
+				gapCtx, p.spotExName, p.coin, p.futuresExName, futKey, p.thresholdPct, direction)
 			gapCancel()
 			if gErr != nil {
 				writeLog(fmt.Sprintf("[헷지분할] 갭 충족 물량 계산 실패: %v -- 500ms 후 재시도", gErr))

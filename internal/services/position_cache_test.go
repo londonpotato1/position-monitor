@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/londonpotato1/position-monitor/internal/exchange"
+	"github.com/londonpotato1/position-monitor/internal/gap"
 
 	"github.com/rs/zerolog"
 )
@@ -497,5 +499,243 @@ func TestMatchPairsUpbitCoinAlias(t *testing.T) {
 	defer release()
 	if !cs.ClosingFutures("binance", "MEMEUSDT") || cs.ClosingFutures("bybit", "MEMEUSDT") {
 		t.Fatalf("ClosingFutures upbit_binance_MEME2: want binance MEMEUSDT true, bybit false")
+	}
+}
+
+// Gensyn: 업비트·빗썸·OKX·Bitget·KuCoin·MEXC 는 AI, 바이낸스·Gate 현물과 바이낸스·Gate·바이빗 선물은 AIGENSYN, OKX 선물은 AI.
+// 바이낸스·Gate 현물 AI(Sleepless)와 Gate 선물 AI_USDT 는 다른 토큰이라 Gensyn 과 짝짓지 않는다.
+func TestMatchPairsGensyn(t *testing.T) {
+	fut := func(ex, sym, side string) futuresPos {
+		return futuresPos{exchange: ex, coin: extractCoin(sym), position: &exchange.Position{Symbol: sym, Side: side, Size: 100}}
+	}
+	spot := func(ex, coin string) spotHolding {
+		return spotHolding{exchange: ex, coin: coin, total: 100, isDomestic: ex == "upbit" || ex == "bithumb"}
+	}
+	gensynFutures := []futuresPos{fut("binance", "AIGENSYNUSDT", "short"), fut("gate", "AIGENSYN_USDT", "short"),
+		fut("bybit", "AIGENSYNUSDT", "short"), fut("okx", "AI-USDT-SWAP", "short")}
+	type tc struct {
+		name     string
+		spots    []spotHolding // nil = 선선
+		futures  []futuresPos
+		wantPair string // "" = 짝 없음
+	}
+	cases := []tc{
+		{"binance AIGENSYN + binance AIGENSYN", []spotHolding{spot("binance", "AIGENSYN")}, gensynFutures[:1], "binance_binance_AIGENSYN"},
+		{"gate AIGENSYN + gate AIGENSYN", []spotHolding{spot("gate", "AIGENSYN")}, gensynFutures[1:2], "gate_gate_AIGENSYN"},
+		{"upbit AI + binance AIGENSYN", []spotHolding{spot("upbit", "AI")}, gensynFutures[:1], "upbit_binance_AI"},
+		{"upbit AI + gate AIGENSYN", []spotHolding{spot("upbit", "AI")}, gensynFutures[1:2], "upbit_gate_AI"},
+		{"upbit AI + bybit AIGENSYN", []spotHolding{spot("upbit", "AI")}, gensynFutures[2:3], "upbit_bybit_AI"},
+		{"bithumb AI + okx AI", []spotHolding{spot("bithumb", "AI")}, gensynFutures[3:], "bithumb_okx_AI"},
+		{"okx AI + bybit AIGENSYN", []spotHolding{spot("okx", "AI")}, gensynFutures[2:3], "okx_bybit_AI"},
+		{"bitget AI + gate AIGENSYN", []spotHolding{spot("bitget", "AI")}, gensynFutures[1:2], "bitget_gate_AI"},
+		{"kucoin AI + binance AIGENSYN", []spotHolding{spot("kucoin", "AI")}, gensynFutures[:1], "kucoin_binance_AI"},
+		{"mexc AI + okx AI", []spotHolding{spot("mexc", "AI")}, gensynFutures[3:], "mexc_okx_AI"},
+		{"binance AIGENSYN + okx AI", []spotHolding{spot("binance", "AIGENSYN")}, gensynFutures[3:], "binance_okx_AIGENSYN"},
+		{"gate AIGENSYN + okx AI", []spotHolding{spot("gate", "AIGENSYN")}, gensynFutures[3:], "gate_okx_AIGENSYN"},
+		{"upbit AI 는 gate AI_USDT(다른 토큰)와 짝짓지 않음", []spotHolding{spot("upbit", "AI")}, []futuresPos{fut("gate", "AI_USDT", "short")}, ""},
+		{"gate AI_USDT 롱은 바이낸스 AIGENSYN 숏과 선선 짝짓지 않음", nil, []futuresPos{fut("gate", "AI_USDT", "long"), gensynFutures[0]}, ""},
+		{"바이낸스 AIGENSYN 롱 + OKX AI 숏은 선선 짝", nil, []futuresPos{fut("binance", "AIGENSYNUSDT", "long"), gensynFutures[3]}, "binance_okx_AI_ff"},
+	}
+	for _, sleepless := range []string{"binance", "gate"} {
+		for _, f := range gensynFutures {
+			cases = append(cases, tc{sleepless + " 현물 AI(Sleepless) 는 " + f.exchange + " " + f.position.Symbol + " 와 짝짓지 않음",
+				[]spotHolding{spot(sleepless, "AI")}, []futuresPos{f}, ""})
+		}
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			result := NewPositionCache(nil, 0, zerolog.Nop()).matchPairs(c.spots, c.futures)
+			if c.wantPair == "" {
+				if len(result.Pairs) != 0 {
+					t.Fatalf("expected no pair: %+v", result.Pairs)
+				}
+				return
+			}
+			if len(result.Pairs) != 1 || result.Pairs[0].PairID != c.wantPair {
+				t.Fatalf("expected one pair %s: %+v", c.wantPair, result)
+			}
+			p := result.Pairs[0]
+			if c.spots == nil {
+				// 선선 청산은 롱 거래소 기준으로 공통 코드를 선물 base 로 바꾼다
+				if base, _ := exchange.ResolveFuturesMapping(p.LongLeg.Exchange, p.Coin); base != extractCoin(p.LongLeg.Symbol) {
+					t.Fatalf("ff close path long base %s, want %s", base, extractCoin(p.LongLeg.Symbol))
+				}
+				return
+			}
+			// 청산 경로: PairID 코인 → 공통 코드 → 선물 base 가 보유 계약과 같아야 한다
+			if base, factor := exchange.ResolveFuturesMapping(p.FuturesLeg.Exchange, exchange.ResolveCommonCoin(p.SpotLeg.Exchange, p.Coin)); base != extractCoin(p.FuturesLeg.Symbol) || factor != 1 {
+				t.Fatalf("close path futures (%s, %v), want (%s, 1)", base, factor, extractCoin(p.FuturesLeg.Symbol))
+			}
+		})
+	}
+
+	// 청산 알림 안전망: 바이낸스 현물 AIGENSYN 짝을 청산 중이면 바이낸스 AIGENSYNUSDT 급감은 제 청산
+	cs := NewCloseService(nil, zerolog.Nop())
+	release, err := cs.acquireInFlight("binance_binance_AIGENSYN", "manual_close")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if !cs.ClosingFutures("binance", "AIGENSYNUSDT") || cs.ClosingFutures("gate", "AI_USDT") {
+		t.Fatalf("ClosingFutures binance_binance_AIGENSYN: want binance AIGENSYNUSDT true, gate AI_USDT false")
+	}
+}
+
+// recordingWS 구독한 오더북 키를 "거래소/심볼/시장" 으로 기록하는 공개 WS 가짜 (연결·수신 없음)
+type recordingWS struct {
+	name string
+	subs *[]string
+}
+
+func (r recordingWS) Name() string                                                        { return r.name }
+func (recordingWS) Connect(context.Context) error                                         { return nil }
+func (recordingWS) Disconnect() error                                                     { return nil }
+func (recordingWS) SubscribeTicker(string, gap.MarketType) error                          { return nil }
+func (recordingWS) UnsubscribeTicker(string, gap.MarketType) error                        { return nil }
+func (recordingWS) UnsubscribeOrderbook(string, gap.MarketType) error                     { return nil }
+func (recordingWS) IsConnected() bool                                                     { return true }
+func (recordingWS) SetOnTicker(func(string, gap.MarketType, float64, float64, time.Time)) {}
+func (recordingWS) SetOnOrderbook(func(string, gap.MarketType, [][2]float64, [][2]float64, time.Time)) {
+}
+func (r recordingWS) SubscribeOrderbook(symbol string, mt gap.MarketType) error {
+	*r.subs = append(*r.subs, r.name+"/"+symbol+"/"+mt.String())
+	return nil
+}
+
+// 이름만 바뀐 계약(factor 1)은 WS 구독도 분할 청산 갭 게이트도 실제 선물 base 로 — Gensyn 짝이 Gate AI_USDT·바이낸스 AIUSDT 호가를 보지 않는다.
+// 1000x 는 갭 계산이 배율 보정 없이 가격을 비교하므로 지금처럼 공통 코드 그대로. 같은 짝의 구독 키와 게이트 조회 키는 같아야 한다.
+func TestGapFuturesKeySubscribeMatchesGate(t *testing.T) {
+	newWS := func(subs *[]string, names ...string) (*gap.Manager, *gap.OrderbookCache) {
+		obs := gap.NewOrderbookCache()
+		m := gap.NewManager(gap.NewPriceCache(), obs, zerolog.Nop())
+		for _, ex := range names {
+			m.RegisterClient(recordingWS{ex, subs})
+		}
+		return m, obs
+	}
+	for _, c := range []struct {
+		spotCoin, futEx, futSym, want string
+		spotTotal                     float64
+	}{
+		{"AI", "gate", "AIGENSYN_USDT", "AIGENSYN", 100},
+		{"AI", "binance", "AIGENSYNUSDT", "AIGENSYN", 100},
+		{"SHIB", "binance", "1000SHIBUSDT", "SHIB", 100_000},
+	} {
+		t.Run(c.futEx+"_"+c.futSym, func(t *testing.T) {
+			var subs []string
+			m, obs := newWS(&subs, "okx", c.futEx)
+			em := NewExchangeManager(zerolog.Nop())
+			em.overseasExchanges["okx"] = &fakeOverseasExchange{spotBalances: map[string]*exchange.Balance{c.spotCoin: {Currency: c.spotCoin, Free: c.spotTotal, Total: c.spotTotal}}}
+			em.overseasExchanges[c.futEx] = &fakeOverseasExchange{position: &exchange.Position{Symbol: c.futSym, Side: "short", Size: 100}}
+			pc := NewPositionCache(em, 5*time.Second, zerolog.Nop())
+			pc.SetWSManager(m)
+			pc.Refresh(context.Background())
+			pairID := "okx_" + c.futEx + "_" + c.spotCoin
+			if resp, _ := pc.Snapshot(); len(resp.Pairs) != 1 || resp.Pairs[0].PairID != pairID {
+				t.Fatalf("want one pair %s: %+v", pairID, resp)
+			}
+			if want := []string{"okx/" + c.spotCoin + "/spot", c.futEx + "/" + c.want + "/futures"}; !slices.Equal(subs, want) {
+				t.Fatalf("WS subscriptions %q, want %q", subs, want)
+			}
+
+			// 갭 게이트: 현물 호가만 있으면 선물 호가 조회 키가 실패 메시지에 찍힌다
+			obs.Set("okx", c.spotCoin, gap.MarketSpot, [][2]float64{{1, 1}}, [][2]float64{{1.01, 1}}, time.Now())
+			cs := NewCloseService(em, zerolog.Nop())
+			cs.SetGapCalculator(gap.NewGapCalculator(m, nil))
+			tm := NewTaskManager(zerolog.Nop())
+			cs.SetTaskManager(tm)
+			if _, err := cs.GradualCloseHedgedPair(context.Background(), pairID, 1, false, 0.5); err != nil {
+				t.Fatal(err)
+			}
+			var msg string
+			for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline) && !strings.Contains(msg, "fut orderbook"); time.Sleep(10 * time.Millisecond) {
+				if tasks := tm.GetAll(); len(tasks) == 1 {
+					msg = tasks[0].Message
+					if strings.Contains(msg, "fut orderbook") {
+						_ = tm.Cancel(tasks[0].ID)
+					}
+				}
+			}
+			for deadline := time.Now().Add(2 * time.Second); cs.IsInFlight(pairID) && time.Now().Before(deadline); {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if want := "fut orderbook unavailable or delayed: " + c.futEx + "/" + c.want; !strings.Contains(msg, want) {
+				t.Fatalf("gap gate message %q, want %q (same key as the WS subscription)", msg, want)
+			}
+		})
+	}
+
+	// 선선 짝: 각 다리는 자기 거래소의 실제 선물 base 로 구독
+	var subs []string
+	m, _ := newWS(&subs, "binance", "okx")
+	em := NewExchangeManager(zerolog.Nop())
+	em.overseasExchanges["binance"] = &fakeOverseasExchange{position: &exchange.Position{Symbol: "AIGENSYNUSDT", Side: "long", Size: 100}}
+	em.overseasExchanges["okx"] = &fakeOverseasExchange{position: &exchange.Position{Symbol: "AI-USDT-SWAP", Side: "short", Size: 100}}
+	pc := NewPositionCache(em, 5*time.Second, zerolog.Nop())
+	pc.SetWSManager(m)
+	pc.Refresh(context.Background())
+	if want := []string{"binance/AIGENSYN/futures", "okx/AI/futures"}; !slices.Equal(subs, want) {
+		t.Fatalf("ff WS subscriptions %q, want %q", subs, want)
+	}
+}
+
+// fundingRecorder 펀딩비 조회 코인을 기록하는 해외 거래소 가짜
+type fundingRecorder struct {
+	*fakeOverseasExchange
+	coin string
+}
+
+func (f *fundingRecorder) GetFundingRate(ctx context.Context, symbol string) (float64, error) {
+	f.coin = symbol
+	return 0.01, nil
+}
+
+// 선선 Gensyn 짝 (롱 = 바이낸스·Gate AIGENSYN, 숏 = OKX AI): 롱 거래소는 현물 거래소가 아니므로 현물 별칭(바이낸스·Gate AI→SLEEPLESSAI)을
+// 타면 안 된다 — 청산 중 두 다리 모두 ClosingFutures, 펀딩비 규칙은 공통 코드 AI 로 조회.
+func TestGensynFuturesPairCommonCoin(t *testing.T) {
+	for _, c := range []struct{ longEx, longSym string }{{"binance", "AIGENSYNUSDT"}, {"gate", "AIGENSYN_USDT"}} {
+		t.Run(c.longEx, func(t *testing.T) {
+			result := NewPositionCache(nil, 0, zerolog.Nop()).matchPairs(nil, []futuresPos{
+				{exchange: c.longEx, coin: extractCoin(c.longSym), position: &exchange.Position{Symbol: c.longSym, Side: "long", Size: 100}},
+				{exchange: "okx", coin: "AI", position: &exchange.Position{Symbol: "AI-USDT-SWAP", Side: "short", Size: 100}},
+			})
+			if len(result.Pairs) != 1 || result.Pairs[0].PairID != c.longEx+"_okx_AI_ff" {
+				t.Fatalf("want one pair %s_okx_AI_ff: %+v", c.longEx, result)
+			}
+			pair := result.Pairs[0]
+
+			cs := NewCloseService(nil, zerolog.Nop())
+			release, err := cs.acquireInFlight(pair.PairID, "gradual_close")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cs.ClosingFutures(c.longEx, c.longSym) || !cs.ClosingFutures("okx", "AI-USDT-SWAP") {
+				t.Errorf("ClosingFutures %s: want true for %s %s and okx AI-USDT-SWAP", pair.PairID, c.longEx, c.longSym)
+			}
+			release()
+
+			em := NewExchangeManager(zerolog.Nop())
+			okx := &fundingRecorder{fakeOverseasExchange: &fakeOverseasExchange{}}
+			em.overseasExchanges["okx"] = okx
+			re := &RuleEngine{exchangeMgr: em, logger: zerolog.Nop()}
+			if _, ok := re.computeValue("funding_rate", pair); !ok || okx.coin != "AI" {
+				t.Errorf("funding_rate %s: ok=%v coin=%q, want okx AI", pair.PairID, ok, okx.coin)
+			}
+		})
+	}
+
+	// 현선 짝은 그대로 현물 별칭을 탄다 (업비트 MEME2 → MEME)
+	result := NewPositionCache(nil, 0, zerolog.Nop()).matchPairs(
+		[]spotHolding{{exchange: "upbit", coin: "MEME2", total: 100, isDomestic: true}},
+		[]futuresPos{{exchange: "okx", coin: "MEME", position: &exchange.Position{Symbol: "MEME-USDT-SWAP", Side: "short", Size: 100}}})
+	em := NewExchangeManager(zerolog.Nop())
+	okx := &fundingRecorder{fakeOverseasExchange: &fakeOverseasExchange{}}
+	em.overseasExchanges["okx"] = okx
+	re := &RuleEngine{exchangeMgr: em, logger: zerolog.Nop()}
+	if len(result.Pairs) != 1 {
+		t.Fatalf("want one upbit_okx_MEME2 pair: %+v", result)
+	}
+	if _, ok := re.computeValue("funding_rate", result.Pairs[0]); !ok || okx.coin != "MEME" {
+		t.Errorf("funding_rate upbit_okx_MEME2: ok=%v coin=%q, want MEME", ok, okx.coin)
 	}
 }

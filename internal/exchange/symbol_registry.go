@@ -17,7 +17,8 @@ var FuturesRegistry = map[string]map[string]FuturesMapping{
 		"LUNA":     {FuturesBase: "LUNA2", ScaleFactor: 1},
 		"BEAM":     {FuturesBase: "BEAMX", ScaleFactor: 1},
 		"BROCCOLI": {FuturesBase: "BROCCOLI714", ScaleFactor: 1},
-		"PROS":     {FuturesBase: "PHAROS", ScaleFactor: 1}, // Pharos Network (구 Prosper 토큰 아님)
+		"PROS":     {FuturesBase: "PHAROS", ScaleFactor: 1},   // Pharos Network (구 Prosper 토큰 아님)
+		"AI":       {FuturesBase: "AIGENSYN", ScaleFactor: 1}, // Gensyn (공통 코드 AI). 바이낸스 현물 AI 는 Sleepless — spotCoinAlias
 		// 1000x 토큰
 		"SHIB":   {FuturesBase: "1000SHIB", ScaleFactor: 1000},
 		"PEPE":   {FuturesBase: "1000PEPE", ScaleFactor: 1000},
@@ -51,14 +52,20 @@ var FuturesRegistry = map[string]map[string]FuturesMapping{
 		// 1000000x 토큰
 		"CHEEMS": {FuturesBase: "1000000CHEEMS", ScaleFactor: 1000000},
 	},
+	"gate": {
+		"AI": {FuturesBase: "AIGENSYN", ScaleFactor: 1}, // Gensyn. Gate 선물 AI_USDT 는 다른 토큰 — matchPairs 가 짝짓지 않는다
+	},
 }
 
-// spotCoinAlias 거래소별 현물 코드 → 해외 선물 공통 코드 (같은 토큰인데 업비트만 다른 코드로 상장).
+// spotCoinAlias 거래소별 현물 코드 → 해외 선물 공통 코드 (같은 토큰인데 거래소마다 다른 코드로 상장).
 // 업비트 UP2·AMP2 는 Gate UP·AMP 선물과 다른 토큰이라 넣지 않는다 (짝지으면 가짜 헷지).
+// SLEEPLESSAI 는 어떤 선물에도 없는 코드 — 바이낸스·Gate 현물 AI(Sleepless AI)가 Gensyn(공통 AI) 선물과 짝지어지지 않게 한다.
 var spotCoinAlias = map[string]map[string]string{
 	"upbit": {
 		"MEME2": "MEME", // Memecoin(ERC-20 contract address 0xb131f4a55907b10d1f0a50d8ab8fa09ec342cd74): 바이낸스·Gate·Bitget MEME 와 컨트랙트 동일 (업비트 공지 6853)
 	},
+	"binance": {"AIGENSYN": "AI", "AI": "SLEEPLESSAI"},
+	"gate":    {"AIGENSYN": "AI", "AI": "SLEEPLESSAI"},
 }
 
 // ResolveCommonCoin 현물 거래소 코드 → 해외 공통 코드 (별칭 없으면 그대로). 선물 쪽 조회·매칭에만 쓴다 — 현물 주문은 거래소 코드 그대로.

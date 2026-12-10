@@ -550,3 +550,16 @@ func TestLiqVoiceIsolation(t *testing.T) {
 		})
 	}
 }
+
+// 레지스트리가 그 거래소에서 다른 계약으로 바꾸는 선물(Gate AI_USDT → AIGENSYN)은 다른 토큰 — 젠신으로 말하지 않는다.
+func TestVoiceCoinRegistryRemap(t *testing.T) {
+	for _, c := range []struct{ ex, sym, want string }{
+		{"gate", "AI_USDT", ""}, {"binance", "AIUSDT", ""},
+		{"gate", "AIGENSYN_USDT", "AI"}, {"binance", "AIGENSYNUSDT", "AI"}, {"bybit", "AIGENSYNUSDT", "AI"}, {"okx", "AI-USDT-SWAP", "AI"},
+		{"binance", "1000SHIBUSDT", "SHIB"}, {"bybit", "SHIB1000USDT", "SHIB"},
+	} {
+		if got := voiceCoin(c.ex, c.sym, false); got != c.want {
+			t.Errorf("voiceCoin(%s, %s) = %q, want %q", c.ex, c.sym, got, c.want)
+		}
+	}
+}

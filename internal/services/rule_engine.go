@@ -355,7 +355,7 @@ func (re *RuleEngine) computeValue(conditionType string, pair HedgedPositionPair
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		coin := pair.Coin
-		if pair.SpotLeg != nil {
+		if pair.PairType == "spot_futures" && pair.SpotLeg != nil { // 선선 짝의 SpotLeg 는 롱 선물 다리, Coin 은 이미 공통 코드
 			coin = exchange.ResolveCommonCoin(pair.SpotLeg.Exchange, pair.Coin) // 업비트 MEME2 짝 → MEME
 		}
 		rate, err := frProvider.GetFundingRate(ctx, coin)
