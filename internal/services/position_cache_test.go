@@ -579,6 +579,15 @@ func TestMatchPairsGensyn(t *testing.T) {
 	if !cs.ClosingFutures("binance", "AIGENSYNUSDT") || cs.ClosingFutures("gate", "AI_USDT") {
 		t.Fatalf("ClosingFutures binance_binance_AIGENSYN: want binance AIGENSYNUSDT true, gate AI_USDT false")
 	}
+	// 업비트 AI ↔ Gate AIGENSYN 청산 중에도 같은 Gate 의 다른 토큰 AI_USDT 급감 경보는 묻지 않는다
+	release2, err := cs.acquireInFlight("upbit_gate_AI", "manual_close")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release2()
+	if !cs.ClosingFutures("gate", "AIGENSYN_USDT") || cs.ClosingFutures("gate", "AI_USDT") {
+		t.Fatalf("ClosingFutures upbit_gate_AI: want gate AIGENSYN_USDT true, gate AI_USDT false")
+	}
 }
 
 // recordingWS 구독한 오더북 키를 "거래소/심볼/시장" 으로 기록하는 공개 WS 가짜 (연결·수신 없음)

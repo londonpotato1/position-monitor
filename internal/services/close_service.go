@@ -255,7 +255,11 @@ func (cs *CloseService) ClosingFutures(exName, symbol string) bool {
 			ids = append(ids, id)
 		}
 	}
-	coin, _ := normalize1000x(extractCoin(symbol))
+	base := extractCoin(symbol)
+	if exchange.ResolveFuturesSymbol(exName, base) != base {
+		return false // 이 거래소 레지스트리가 다른 계약으로 바꾸는 코인 = 이름만 같은 다른 토큰 (Gate AI_USDT) — 짝 청산과 무관
+	}
+	coin, _ := normalize1000x(base)
 	for _, id := range ids {
 		ff := strings.HasSuffix(id, "_ff")
 		p := strings.SplitN(strings.TrimSuffix(id, "_ff"), "_", 3)
