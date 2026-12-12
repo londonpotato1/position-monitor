@@ -69,10 +69,10 @@ func (a *Adapter) GetTicker(ctx context.Context, symbol string) (*exchange.Ticke
 	}, nil
 }
 
-// GetKRWPrices KRW 마켓 전체 현재가를 한 번의 요청으로 조회 (코인 → trade_price)
-// KRW 마켓이 없는 코인은 결과에 없다.
+// GetKRWPrices KRW·BTC 마켓 전체 현재가를 한 번의 요청으로 조회 (코인 → 원화 가격)
+// 원화 마켓 없는 BTC 마켓 전용 코인(INIT 등)은 BTC 가격 × KRW-BTC 로 환산. 둘 다 없으면 결과에 없다.
 func (a *Adapter) GetKRWPrices(ctx context.Context) (map[string]float64, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", BaseURL+"/ticker/all?quote_currencies=KRW", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", BaseURL+"/ticker/all?quote_currencies=KRW,BTC", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -94,8 +94,18 @@ func (a *Adapter) GetKRWPrices(ctx context.Context) (map[string]float64, error) 
 		return nil, err
 	}
 	prices := make(map[string]float64, len(tickers))
+	inBTC := make(map[string]float64)
 	for _, t := range tickers {
-		prices[strings.TrimPrefix(t.Market, "KRW-")] = t.TradePrice
+		if coin, ok := strings.CutPrefix(t.Market, "KRW-"); ok {
+			prices[coin] = t.TradePrice
+		} else if coin, ok := strings.CutPrefix(t.Market, "BTC-"); ok {
+			inBTC[coin] = t.TradePrice
+		}
+	}
+	for coin, p := range inBTC {
+		if _, ok := prices[coin]; !ok && prices["BTC"] > 0 {
+			prices[coin] = p * prices["BTC"]
+		}
 	}
 	return prices, nil
 }

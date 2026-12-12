@@ -144,7 +144,7 @@ func (s *PortfolioService) GetSummary(ctx context.Context) (*PortfolioSummary, e
 			continue
 		}
 
-		// 업비트: KRW 마켓 전체 가격을 한 번에 조회. 요청 자체가 실패하면 코인별 조회로 대체.
+		// 업비트: KRW·BTC 마켓 전체 가격을 한 번에 조회 (BTC 마켓 전용 코인은 원화 환산). 요청 자체가 실패하면 코인별 조회로 대체.
 		var krwPrices map[string]float64
 		if bp, ok := domEx.(interface {
 			GetKRWPrices(context.Context) (map[string]float64, error)
@@ -166,7 +166,7 @@ func (s *PortfolioService) GetSummary(ctx context.Context) (*PortfolioSummary, e
 				spotValueUSD += bal.Total / usdtKRWRate
 				continue
 			}
-			// 코인 → KRW 가격 조회 (일괄 결과에 없는 코인 = KRW 마켓 없음)
+			// 코인 → KRW 가격 조회 (일괄 결과에 없는 코인 = KRW·BTC 마켓 모두 없음)
 			price := krwPrices[coin]
 			if krwPrices == nil {
 				priceCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
